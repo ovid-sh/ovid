@@ -107,6 +107,24 @@ func pageArg(cmd string, a args) tool.Page {
 	return pg
 }
 
+func parseTimeoutMS(cmd, flagName, v string) int {
+	if ms, err := strconv.Atoi(v); err == nil {
+		if ms <= 0 {
+			usageErr(cmd, flagName+" takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
+		}
+		return ms
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		ms := int(d.Milliseconds())
+		if ms < 1 {
+			ms = 1
+		}
+		return ms
+	}
+	usageErr(cmd, flagName+" takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
+	return 0
+}
+
 func main() {
 	// With OVID_CONFINE set this process is a launcher for a confined
 	// program, and tool's init has already replaced it; see tool.ConfineMain.
@@ -189,20 +207,7 @@ func main() {
 			Z3Path:     a.vals["z3"],
 		}
 		if v, ok := a.vals["timeout"]; ok {
-			if ms, err := strconv.Atoi(v); err == nil {
-				if ms <= 0 {
-					usageErr(cmd, "--timeout takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
-				}
-				o.TimeoutMS = ms
-			} else if d, err := time.ParseDuration(v); err == nil && d > 0 {
-				ms := int(d.Milliseconds())
-				if ms < 1 {
-					ms = 1
-				}
-				o.TimeoutMS = ms
-			} else {
-				usageErr(cmd, "--timeout takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
-			}
+			o.TimeoutMS = parseTimeoutMS(cmd, "--timeout", v)
 		}
 		os.Exit(tool.Verify(dirArg(a, 0), o, w))
 	case "dump":
@@ -232,11 +237,15 @@ func main() {
 		pg := pageArg(cmd, a)
 		os.Exit(tool.Grep(dirArg(a, 1), a.pos[0], a.vals["pkg"], a.bools["std"], a.bools["json"], pg.Offset, pg.Limit, w))
 	case "edit":
-		a := parse(cmd, argv, []string{"C", "rev"}, []string{"dry-run", "require-clean", "allow-broken", "show", "force"})
+		a := parse(cmd, argv, []string{"C", "rev", "verify-timeout", "z3"}, []string{"dry-run", "require-clean", "allow-broken", "show", "force", "verify"})
 		if len(a.pos) != 1 {
-			usageErr(cmd, "usage: ovid edit <file|-> [--rev REV] [--dry-run] [--require-clean|--allow-broken] [--show] [--force]; see ovid help edit")
+			usageErr(cmd, "usage: ovid edit <file|-> [--rev REV] [--dry-run] [--require-clean|--allow-broken] [--verify] [--show] [--force]; see ovid help edit")
 		}
-		os.Exit(tool.Edit(dirArg(a, 1), a.pos[0], tool.EditOpts{DryRun: a.bools["dry-run"], RequireClean: a.bools["require-clean"], AllowBroken: a.bools["allow-broken"], Show: a.bools["show"], Force: a.bools["force"], Revision: a.vals["rev"]}, w))
+		eo := tool.EditOpts{DryRun: a.bools["dry-run"], RequireClean: a.bools["require-clean"], AllowBroken: a.bools["allow-broken"], Show: a.bools["show"], Force: a.bools["force"], Verify: a.bools["verify"], Z3Path: a.vals["z3"], Revision: a.vals["rev"]}
+		if v, ok := a.vals["verify-timeout"]; ok {
+			eo.VerifyTimeoutMS = parseTimeoutMS(cmd, "--verify-timeout", v)
+		}
+		os.Exit(tool.Edit(dirArg(a, 1), a.pos[0], eo, w))
 	case "rename":
 		a := parse(cmd, argv, []string{"C", "name"}, []string{"dry-run"})
 		if len(a.pos) != 2 {
@@ -254,7 +263,7 @@ func main() {
 	case "replace", "insert", "append", "delete":
 		// One edit op with its text on stdin (or --text-file), so a shell
 		// heredoc carries code without JSON escaping.
-		a := parse(cmd, argv, []string{"C", "expect", "rev", "before", "after", "file", "text-file"}, []string{"dry-run", "require-clean", "allow-broken", "show", "force"})
+		a := parse(cmd, argv, []string{"C", "expect", "rev", "before", "after", "file", "text-file", "verify-timeout", "z3"}, []string{"dry-run", "require-clean", "allow-broken", "show", "force", "verify"})
 		op := tool.EditOp{Op: cmd, Expect: a.vals["expect"], File: a.vals["file"]}
 		from := a.vals["text-file"]
 		if from == "" && cmd != "delete" {
@@ -287,7 +296,11 @@ func main() {
 			}
 			op.ID = a.pos[0]
 		}
-		os.Exit(tool.EditOne(dirArg(a, 1<<30), op, from, tool.EditOpts{DryRun: a.bools["dry-run"], RequireClean: a.bools["require-clean"], AllowBroken: a.bools["allow-broken"], Show: a.bools["show"], Force: a.bools["force"], Revision: a.vals["rev"]}, w))
+		eo := tool.EditOpts{DryRun: a.bools["dry-run"], RequireClean: a.bools["require-clean"], AllowBroken: a.bools["allow-broken"], Show: a.bools["show"], Force: a.bools["force"], Verify: a.bools["verify"], Z3Path: a.vals["z3"], Revision: a.vals["rev"]}
+		if v, ok := a.vals["verify-timeout"]; ok {
+			eo.VerifyTimeoutMS = parseTimeoutMS(cmd, "--verify-timeout", v)
+		}
+		os.Exit(tool.EditOne(dirArg(a, 1<<30), op, from, eo, w))
 	default:
 		usageErr("", "unknown command "+cmd+"; commands: init check build run test verify outline show refs grep edit replace insert append delete rename move dump version help")
 	}

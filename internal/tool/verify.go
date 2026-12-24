@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"ovid/internal/ir"
+	"ovid/internal/module"
 	"ovid/internal/verify"
 )
 
@@ -108,4 +109,128 @@ func Verify(dir string, opts VerifyOpts, w io.Writer) int {
 		return ExitOK
 	}
 	return ExitFail
+}
+
+func touchedFuncs(nm *module.Module, sps []*splice) []verifyTarget {
+	type interval struct{ lo, hi int }
+	byFile := map[string][]interval{}
+	for _, s := range sps {
+		byFile[s.abs] = append(byFile[s.abs], interval{s.newOff, s.newOff + len(s.text)})
+	}
+	touched := map[string]bool{}
+	for pi := range nm.Prog.Packages {
+		pkg := &nm.Prog.Packages[pi]
+		if nm.Std[pkg.Path] {
+			continue
+		}
+		for fi := range pkg.Funcs {
+			fn := &pkg.Funcs[fi]
+			if fn.Span.File < 0 || fn.Span.File >= len(nm.Files) {
+				continue
+			}
+			f := nm.Files[fn.Span.File]
+			ivs := byFile[f.Abs]
+			if len(ivs) == 0 {
+				continue
+			}
+			fnStart := module.DocStart(f.Src, fn.Span.Off)
+			fnEnd := fn.Span.End
+			for _, iv := range ivs {
+				if iv.lo <= fnEnd && iv.hi >= fnStart {
+					touched[pkg.Path+"."+fn.Name] = true
+					break
+				}
+			}
+		}
+	}
+	var targets []verifyTarget
+	seen := map[*ir.Func]bool{}
+	for pi := range nm.Prog.Packages {
+		pkg := &nm.Prog.Packages[pi]
+		if nm.Std[pkg.Path] {
+			continue
+		}
+		for fi := range pkg.Funcs {
+			fn := &pkg.Funcs[fi]
+			add := touched[pkg.Path+"."+fn.Name]
+			if !add {
+				for _, st := range fn.Body {
+					if st == nil {
+						continue
+					}
+					st.Walk(func(n *ir.Node) {
+						if n != nil && n.Op == "call" && !add {
+							cp := n.Pkg
+							if cp == "" {
+								cp = pkg.Path
+							}
+							if touched[cp+"."+n.Func] {
+								add = true
+							}
+						}
+					})
+					if add {
+						break
+					}
+				}
+			}
+			if add && !seen[fn] {
+				seen[fn] = true
+				targets = append(targets, verifyTarget{pkg: pkg, fn: fn})
+			}
+		}
+	}
+	return targets
+}
+
+func verifyEdit(w io.Writer, nm *module.Module, sps []*splice, o EditOpts) (map[string]any, int) {
+	ms, err := verify.ExtractModuleSpecs(nm)
+	if err != nil {
+		return nil, fail(w, "spec", err.Error()+"; nothing was written", "check @requires, @ensures, @invariant, and @assert comment syntax")
+	}
+	z3Path, err := verify.FindZ3(o.Z3Path)
+	if err != nil {
+		return nil, fail(w, "verify", err.Error()+"; nothing was written", "install z3, set OVID_Z3, or pass --z3 <path>")
+	}
+	targets := touchedFuncs(nm, sps)
+	vOpts := verify.Options{Z3Path: z3Path, TimeoutMS: o.VerifyTimeoutMS}
+	var proved, refuted, unknown, skipped int
+	for _, t := range targets {
+		res, err := verify.VerifyFunc(nm, ms, t.pkg, t.fn, vOpts)
+		if err != nil {
+			return nil, fail(w, "verify", err.Error()+"; nothing was written", "")
+		}
+		emit(w, res)
+		switch res.Status {
+		case "proved":
+			proved++
+		case "refuted":
+			refuted++
+		case "unknown":
+			unknown++
+		case "skipped":
+			skipped++
+		}
+	}
+	if refuted > 0 || unknown > 0 {
+		emit(w, map[string]any{
+			"ok":       false,
+			"error":    "verify",
+			"message":  "verification failed for edited code; nothing was written",
+			"proved":   proved,
+			"refuted":  refuted,
+			"unknown":  unknown,
+			"skipped":  skipped,
+			"revision": nm.Revision(),
+			"hint":     "fix the refuted/unknown checks above, or drop --verify to write anyway",
+		})
+		return nil, ExitFail
+	}
+	return map[string]any{
+		"ok":      true,
+		"proved":  proved,
+		"refuted": 0,
+		"unknown": 0,
+		"skipped": skipped,
+	}, ExitOK
 }

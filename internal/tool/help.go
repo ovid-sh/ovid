@@ -392,11 +392,11 @@ ovid grep <regexp> [--pkg P] [--std] [--json] [--offset N] [--limit N]
   has_more,next_offset,revision}. count is what was printed, total all there
   is; pass next_offset as --offset for the next page, and if revision has
   changed between pages, start again.
-ovid edit <file|-> [--rev REV] [--dry-run] [--require-clean|--allow-broken] [--show]
-  [--force]   see: ovid help edit
+ovid edit <file|-> [--rev REV] [--dry-run] [--require-clean|--allow-broken] [--verify]
+  [--verify-timeout MS|D] [--z3 path] [--show] [--force]   see: ovid help edit
 ovid replace <id> | insert --after <id> | insert --before <id> | append <id>
   | delete <id>   --expect H | --rev REV | --force   [--text-file F] [--dry-run]
-  [--require-clean|--allow-broken] [--show]
+  [--require-clean|--allow-broken] [--verify] [--verify-timeout MS|D] [--z3 path] [--show]
   One edit op; the text is read from stdin (or F), so a heredoc works:
     ovid replace st:app.main:3 --expect 1f0c9a2b7d4e <<'EOF'
     ovid/io.Print(io, "a \"quoted\" line\n")
@@ -498,6 +498,9 @@ Examples:
 An edit that adds check errors is refused and nothing is written;
 --require-clean also refuses one that leaves any, and --allow-broken
 writes it anyway (one step of a change that spans several edits).
+--verify also runs ovid verify (Z3) on touched functions and their direct
+callers, refusing to write if verification fails (--verify-timeout sets
+the per-VC solver timeout, --z3 picks the z3 binary).
 --dry-run applies in memory and reports, without writing; it fails
 (ok:false, exit 1) if the change would add errors.
 Writers (edit, rename, move) take a lock on ovid.mod. If another holds it,

@@ -201,6 +201,9 @@ func unknownKey(keys, allowed []string) string {
 // revision guard given on the command line. Force skips every guard.
 type EditOpts struct {
 	DryRun, RequireClean, AllowBroken, Show, Force bool
+	Verify                                         bool
+	VerifyTimeoutMS                                int
+	Z3Path                                         string
 	Revision                                       string
 }
 
@@ -295,7 +298,27 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 	case o.AllowBroken:
 		guard = guardNone
 	}
-	return applySplices(w, dir, m, sps, req.Ops, o.DryRun, guard, o.Show, nil)
+	p, code := planSplices(w, dir, m, nil, sps, req.Ops, guard, o.Show, nil)
+	if p == nil {
+		return code
+	}
+	if o.Verify {
+		if len(p.after.diags) > 0 {
+			p.after.writeDiags(w)
+			return fail(w, "verify", "cannot verify a module with check errors; nothing was written", "fix the check errors or drop --verify")
+		}
+		vsummary, code := verifyEdit(w, p.after.m, sps, o)
+		if code != ExitOK {
+			return code
+		}
+		p.res["verify"] = vsummary
+	}
+	if !o.DryRun {
+		if code := commitFiles(w, p.m, p.loaded, p.overlay); code != ExitOK {
+			return code
+		}
+	}
+	return p.emit(w, o.DryRun)
 }
 
 // applySplices applies text splices, reparses, checks, and writes.

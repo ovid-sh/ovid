@@ -3,6 +3,8 @@ package tool
 import (
 	"bytes"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"ovid/internal/verify"
@@ -219,6 +221,213 @@ func main(io *ovid/io.Cap) i64 {
 		sum := last(t, buf.String())
 		if sum["ok"] != false || sum["error"] != "spec" {
 			t.Fatalf("expected error:spec, got: %v", sum)
+		}
+	})
+}
+
+func TestEditVerify(t *testing.T) {
+	mainPath := func(dir string) string {
+		return filepath.Join(dir, "demo", "main.ov")
+	}
+
+	t.Run("refuses_overflow", func(t *testing.T) {
+		needZ3(t)
+		orig := `package demo
+import ovid/io
+
+func Inc(x i64) i64 {
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": orig})
+		var buf bytes.Buffer
+		f := filepath.Join(dir, "edit.txt")
+		if err := os.WriteFile(f, []byte("func Inc(x i64) i64 {\n  return x + 1\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code := EditOne(dir, EditOp{Op: "replace", ID: "fn:demo.Inc"}, f, EditOpts{Force: true, Verify: true}, &buf)
+		if code != ExitFail {
+			t.Fatalf("EditOne exit=%d, want %d; out:\n%s", code, ExitFail, buf.String())
+		}
+		sum := last(t, buf.String())
+		if sum["ok"] != false || sum["error"] != "verify" {
+			t.Fatalf("expected error:verify, got: %v", sum)
+		}
+		gotSrc, err := os.ReadFile(mainPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSrc) != orig {
+			t.Fatalf("file should be unchanged on disk; got:\n%s", gotSrc)
+		}
+	})
+
+	t.Run("accepts_proved", func(t *testing.T) {
+		needZ3(t)
+		orig := `package demo
+import ovid/io
+
+func Inc(x i64) i64 {
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": orig})
+		f := filepath.Join(dir, "edit.txt")
+		newFn := "func Inc(x i64) i64 {\n  if x >= 9223372036854775807 {\n    return x\n  }\n  return x + 1\n}\n"
+		if err := os.WriteFile(f, []byte(newFn), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		code := EditOne(dir, EditOp{Op: "replace", ID: "fn:demo.Inc"}, f, EditOpts{Force: true, Verify: true}, &buf)
+		if code != ExitOK {
+			t.Fatalf("EditOne exit=%d, out:\n%s", code, buf.String())
+		}
+		sum := last(t, buf.String())
+		vm, ok := sum["verify"].(map[string]any)
+		if sum["ok"] != true || sum["written"] != true || !ok || vm["ok"] != true || vm["proved"].(float64) < 1 {
+			t.Fatalf("unexpected receipt: %v", sum)
+		}
+		gotSrc, err := os.ReadFile(mainPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotSrc), "return x + 1") {
+			t.Fatalf("expected updated source on disk, got:\n%s", gotSrc)
+		}
+	})
+
+	t.Run("catches_broken_caller", func(t *testing.T) {
+		needZ3(t)
+		orig := `package demo
+import ovid/io
+
+// @requires lo <= hi
+// @ensures lo <= result && result <= hi
+func Clamp(x i64, lo i64, hi i64) i64 {
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+func UseClamp(x i64) i64 {
+  return Clamp(x, 0, 10)
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": orig})
+		f := filepath.Join(dir, "edit.txt")
+		tighter := "// @requires lo <= hi && hi <= 5\n// @ensures lo <= result && result <= hi\nfunc Clamp(x i64, lo i64, hi i64) i64 {\n  if x < lo {\n    return lo\n  }\n  if x > hi {\n    return hi\n  }\n  return x\n}\n"
+		if err := os.WriteFile(f, []byte(tighter), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		code := EditOne(dir, EditOp{Op: "replace", ID: "fn:demo.Clamp"}, f, EditOpts{Force: true, Verify: true}, &buf)
+		if code != ExitFail {
+			t.Fatalf("EditOne exit=%d, want %d; out:\n%s", code, ExitFail, buf.String())
+		}
+		rs := lines(t, buf.String())
+		var sawCallerRefuted bool
+		for _, r := range rs {
+			if r["fact"] == "verify" && r["func"] == "fn:demo.UseClamp" && r["status"] == "refuted" {
+				sawCallerRefuted = true
+			}
+		}
+		if !sawCallerRefuted {
+			t.Fatalf("expected fn:demo.UseClamp to be refuted in:\n%s", buf.String())
+		}
+		gotSrc, err := os.ReadFile(mainPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSrc) != orig {
+			t.Fatalf("file should be unchanged on disk; got:\n%s", gotSrc)
+		}
+	})
+
+	t.Run("dry_run_verify", func(t *testing.T) {
+		needZ3(t)
+		orig := `package demo
+import ovid/io
+
+func Inc(x i64) i64 {
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": orig})
+		f := filepath.Join(dir, "edit.txt")
+		if err := os.WriteFile(f, []byte("func Inc(x i64) i64 {\n  return 1\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		code := EditOne(dir, EditOp{Op: "replace", ID: "fn:demo.Inc"}, f, EditOpts{Force: true, DryRun: true, Verify: true}, &buf)
+		if code != ExitOK {
+			t.Fatalf("EditOne dry-run exit=%d, out:\n%s", code, buf.String())
+		}
+		sum := last(t, buf.String())
+		vm, ok := sum["verify"].(map[string]any)
+		if sum["ok"] != true || sum["written"] != false || !ok || vm["ok"] != true {
+			t.Fatalf("unexpected dry-run receipt: %v", sum)
+		}
+		gotSrc, err := os.ReadFile(mainPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSrc) != orig {
+			t.Fatalf("dry-run should not modify disk")
+		}
+	})
+
+	t.Run("bad_spec_refused", func(t *testing.T) {
+		orig := `package demo
+import ovid/io
+
+func Inc(x i64) i64 {
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": orig})
+		f := filepath.Join(dir, "edit.txt")
+		if err := os.WriteFile(f, []byte("// @requires x +\nfunc Inc(x i64) i64 {\n  return 0\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		code := EditOne(dir, EditOp{Op: "replace", ID: "fn:demo.Inc"}, f, EditOpts{Force: true, Verify: true}, &buf)
+		if code != ExitFail {
+			t.Fatalf("EditOne bad spec exit=%d, want %d; out:\n%s", code, ExitFail, buf.String())
+		}
+		sum := last(t, buf.String())
+		if sum["ok"] != false || sum["error"] != "spec" {
+			t.Fatalf("expected error:spec, got: %v", sum)
+		}
+		gotSrc, err := os.ReadFile(mainPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSrc) != orig {
+			t.Fatalf("file should be unchanged on disk")
 		}
 	})
 }

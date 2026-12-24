@@ -92,7 +92,8 @@ it: after any change to that decl the edit is refused, so it cannot land on
 a statement that took the id, while edits to other decls are unaffected. After applying, the module is reparsed and
 checked in memory. An edit that adds check errors is refused unless
 `--allow-broken` is given; `--require-clean` also refuses one that leaves
-any, and `--dry-run` never writes.
+any, `--verify` also runs Z3 verification on touched functions and their
+direct callers before writing, and `--dry-run` never writes.
 
 Agents can share a module. On Unix, writers take a lock on `ovid.mod` and
 run one at a time, and files are replaced atomically, so no edit is lost to
