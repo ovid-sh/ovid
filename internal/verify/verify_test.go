@@ -363,6 +363,10 @@ func TestVerifyRealOvidCode(t *testing.T) {
 		"fn:ovid/io.Code",
 		"fn:ovid/io.ErrText",
 		"fn:ovid/io.DirLen",
+		"fn:ovid/io.Write",
+		"fn:ovid/mem.Eq",
+		"fn:ovid/mem.EqC",
+		"fn:ovid/mem.WBytes",
 		"fn:ovid/asm.RodataVAddr",
 		"fn:ovid/asm.PutU64",
 		"fn:ovid/cg.CalleeReg",
@@ -586,5 +590,124 @@ func main(io *ovid/io.Cap) i64 {
 	}
 	if r := res["fn:demo.UdivBuggy"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "div_zero" {
 		t.Fatalf("UdivBuggy: want refuted div_zero, got %+v", r)
+	}
+}
+
+func TestVerifyLowLevelBuiltins(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+type Rec struct {
+  a i64
+  flag bool
+  buf bytes
+  next *Rec
+}
+
+type Other struct {
+  v i64
+}
+
+func BytesNeg(p i64, n i64) i64 {
+  var b bytes = bytes(p, n)
+  return len(b)
+}
+
+// @requires n >= 0 && i >= 0 && i < n
+func BytesSafe(p i64, n i64, i i64) i64 {
+  var b bytes = bytes(p, n)
+  // @assert len(b) == n
+  return b[i]
+}
+
+func PtrSliceBug(b bytes) i64 {
+  return ptr(b[0:1])
+}
+
+// @requires len(b) >= 1
+func PtrSliceSafe(b bytes) i64 {
+  return ptr(b[0:1])
+}
+
+func CheckMeta() i64 {
+  var sz i64 = sizeof(Rec)
+  var sl i64 = strlen("hello")
+  var sp i64 = strptr("hello")
+  // @assert sz == 40
+  // @assert sl == 5
+  // @assert sp != 0
+  return sz + sl
+}
+
+func CastUncheckedDeref(x i64) i64 {
+  var r *Rec = x as *Rec
+  return r.a
+}
+
+// @requires x != 0
+func CastCheckedDeref(x i64) i64 {
+  var r *Rec = x as *Rec
+  var back i64 = r as i64
+  var b bool = true
+  var bi i64 = b as i64
+  var bb bool = bi as bool
+  // @assert bi == 1 && bb && back == x
+  return r.a
+}
+
+func CastPunningSkip(r *Rec) *Other {
+  return (r as *Other)
+}
+
+// @requires 0 <= x && x <= 65535
+func CheckBswap(x i64, y i64) i64 {
+  var a i64 = bswap16(x)
+  var b i64 = bswap16(a)
+  var c i64 = bswap32(0x12345678)
+  var d i64 = bswap64(bswap64(y))
+  var e i64 = bswap16(0x1234)
+  // @assert b == x
+  // @assert 0 <= a && a <= 65535
+  // @assert c == 0x78563412
+  // @assert d == y
+  // @assert e == 0x3412
+  return a + c
+}
+
+func CheckUmulhi(x i64) i64 {
+  var z i64 = umulhi(0, x)
+  var m i64 = umulhi(-1, 2)
+  // @assert z == 0 && m == 1
+  return z + m
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	if r := res["fn:demo.BytesNeg"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" {
+		t.Fatalf("BytesNeg: want refuted bounds, got %+v", r)
+	}
+	if r := res["fn:demo.PtrSliceBug"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" {
+		t.Fatalf("PtrSliceBug: want refuted bounds, got %+v", r)
+	}
+	if r := res["fn:demo.CastUncheckedDeref"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "null_deref" {
+		t.Fatalf("CastUncheckedDeref: want refuted null_deref, got %+v", r)
+	}
+	if r := res["fn:demo.CastPunningSkip"]; r.Status != "skipped" {
+		t.Fatalf("CastPunningSkip: want skipped, got %+v", r)
+	}
+	for _, fn := range []string{
+		"fn:demo.BytesSafe",
+		"fn:demo.PtrSliceSafe",
+		"fn:demo.CheckMeta",
+		"fn:demo.CastCheckedDeref",
+		"fn:demo.CheckBswap",
+		"fn:demo.CheckUmulhi",
+	} {
+		if r := res[fn]; r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v", fn, r)
+		}
 	}
 }

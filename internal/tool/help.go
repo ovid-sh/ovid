@@ -346,7 +346,8 @@ ovid test [--run substr] [--list] [--no-confine]
   --list prints the tests without running them.
 ovid verify [--pkg P] [--func F] [--timeout MS|D] [--jobs N] [--no-cache] [--z3 path] [--std]
   Proves signed i64 overflow absence, div-by-zero absence, null-deref
-  absence on *Struct fields, bounds safety, bitwise/unsigned ops, and
+  absence on *Struct fields, bounds safety (including bytes(p,n) and ptr),
+  bitwise/unsigned/bswap/umulhi ops, safe casts, sizeof/strlen, and
   @requires/@ensures/@invariant/@assert contracts with Z3. One
   {"fact":"verify",func,status,checks,failures,skip_reason,ms} record per
   func (status: proved, refuted, unknown, skipped; refuted failures carry

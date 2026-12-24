@@ -226,14 +226,8 @@ func (v *vcgen) checkSupported() string {
 			reason = "raw memory " + n.Op
 		case "syscall":
 			reason = "syscall"
-		case "bytes", "ptr", "strptr", "strlen", "sizeof", "bswap16", "bswap32", "bswap64":
-			reason = "low-level builtin: " + n.Op
-		case "cast":
-			if n.Arg == nil || n.Arg.Op != "int" || n.Arg.Int != 0 || !strings.HasPrefix(n.Type, "*") {
-				reason = "low-level builtin: cast"
-			}
-		case "umulhi":
-			reason = "unsigned builtin: " + n.Op
+		case "bytes", "ptr", "strptr", "strlen", "sizeof", "bswap16", "bswap32", "bswap64", "cast", "umulhi":
+			// Supported in evalExpr (pointer-punning casts *A -> *B still skip there).
 		case "call":
 			calleePkg := n.Pkg
 			if calleePkg == "" {
@@ -1432,11 +1426,103 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 		return symVal{typ: "i64", smt: fmt.Sprintf("(%s %s %s)", fnName, l, r)}, true
 
 	case "cast":
-		if n.Arg != nil && n.Arg.Op == "int" && n.Arg.Int == 0 && strings.HasPrefix(n.Type, "*") {
-			return symVal{typ: v.resolveType(v.curPkg(), n.Type), smt: "0"}, true
+		dst := v.resolveType(v.curPkg(), n.Type)
+		arg, ok := v.evalExpr(n.Arg, st, emitChecks)
+		if !ok {
+			return symVal{}, false
 		}
-		v.skip = "unsupported cast"
-		return symVal{}, false
+		if strings.HasPrefix(arg.typ, "*") && strings.HasPrefix(dst, "*") && arg.typ != dst {
+			v.skip = "low-level builtin: pointer punning cast"
+			return symVal{}, false
+		}
+		switch {
+		case arg.typ == dst:
+			return symVal{typ: dst, smt: arg.smt}, true
+		case arg.typ == "bool" && (dst == "i64" || strings.HasPrefix(dst, "*")):
+			return symVal{typ: dst, smt: fmt.Sprintf("(ite %s 1 0)", arg.smt)}, true
+		case dst == "bool" && (arg.typ == "i64" || strings.HasPrefix(arg.typ, "*")):
+			return symVal{typ: "bool", smt: fmt.Sprintf("(not (= %s 0))", arg.smt)}, true
+		case (arg.typ == "i64" && strings.HasPrefix(dst, "*")) || (strings.HasPrefix(arg.typ, "*") && dst == "i64"):
+			return symVal{typ: dst, smt: arg.smt}, true
+		default:
+			v.skip = "unsupported cast: " + arg.typ + " -> " + dst
+			return symVal{}, false
+		}
+
+	case "bytes":
+		_, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		ln, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		if emitChecks {
+			v.addVC("bounds", "negative length in bytes(p, n)", st,
+				fmt.Sprintf("(>= %s 0)", ln),
+				watchVar{label: "len", smt: ln})
+		}
+		arr := fmt.Sprintf("bytes_arr_%d", v.nextID())
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", arr)
+		return symVal{typ: "bytes", b: bytesVal{arr: arr, off: "0", len: ln}}, true
+
+	case "ptr":
+		bv, ok := v.evalExpr(n.Arg, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		if bv.typ != "bytes" {
+			v.skip = "ptr on non-bytes: " + bv.typ
+			return symVal{}, false
+		}
+		return v.freshSym("ptr", "i64", &st.pc), true
+
+	case "strlen":
+		return symVal{typ: "i64", smt: smtInt(int64(len(n.Str)))}, true
+
+	case "strptr":
+		sv := v.freshSym("strptr", "i64", &st.pc)
+		st.pc = append(st.pc, fmt.Sprintf("(not (= %s 0))", sv.smt))
+		return sv, true
+
+	case "sizeof":
+		sz, ok := v.structSize(n.Type)
+		if !ok {
+			v.skip = "unknown sizeof type: " + n.Type
+			return symVal{}, false
+		}
+		return symVal{typ: "i64", smt: smtInt(sz)}, true
+
+	case "bswap16", "bswap32", "bswap64":
+		a, ok := v.evalInt(n.Arg, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		bv := toBV(a)
+		var swapped string
+		switch n.Op {
+		case "bswap16":
+			swapped = fmt.Sprintf("((_ zero_extend 48) (concat ((_ extract 7 0) %s) ((_ extract 15 8) %s)))", bv, bv)
+		case "bswap32":
+			swapped = fmt.Sprintf("((_ zero_extend 32) (concat ((_ extract 7 0) %s) ((_ extract 15 8) %s) ((_ extract 23 16) %s) ((_ extract 31 24) %s)))", bv, bv, bv, bv)
+		case "bswap64":
+			swapped = fmt.Sprintf("(concat ((_ extract 7 0) %s) ((_ extract 15 8) %s) ((_ extract 23 16) %s) ((_ extract 31 24) %s) ((_ extract 39 32) %s) ((_ extract 47 40) %s) ((_ extract 55 48) %s) ((_ extract 63 56) %s))", bv, bv, bv, bv, bv, bv, bv, bv)
+		}
+		res := fmt.Sprintf("(ovid_bv2i %s)", swapped)
+		return symVal{typ: "i64", smt: res}, true
+
+	case "umulhi":
+		l, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		r, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		res := fmt.Sprintf("(ovid_bv2i ((_ extract 127 64) (bvmul ((_ zero_extend 64) %s) ((_ zero_extend 64) %s))))", toBV(l), toBV(r))
+		return symVal{typ: "i64", smt: res}, true
 
 	case "field":
 		base, ok := v.evalExpr(n.Base, st, emitChecks)
@@ -1861,4 +1947,32 @@ func andAll(parts []string) string {
 	default:
 		return "(and " + strings.Join(parts, " ") + ")"
 	}
+}
+
+func (v *vcgen) structSize(typeName string) (int64, bool) {
+	full := strings.TrimPrefix(v.resolveType(v.curPkg(), typeName), "*")
+	i := strings.LastIndex(full, ".")
+	if i < 0 {
+		return 0, false
+	}
+	pkg := v.pkgs[full[:i]]
+	if pkg == nil {
+		return 0, false
+	}
+	name := full[i+1:]
+	for _, td := range pkg.Types {
+		if td.Name != name {
+			continue
+		}
+		var sz int64
+		for _, f := range td.Fields {
+			if f.Type == "bytes" {
+				sz += 16
+			} else {
+				sz += 8
+			}
+		}
+		return sz, true
+	}
+	return 0, false
 }
