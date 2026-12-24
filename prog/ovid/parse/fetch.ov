@@ -1,0 +1,183 @@
+package ovid/parse
+
+import ovid/io
+import ovid/mem
+import ovid/sha
+import ovid/http
+
+// Fetch holds one `fetch <pkg> <url> [sha256:<hex>]` entry from ovid.mod.
+type Fetch struct {
+  pkg bytes
+  url bytes
+  sha bytes
+  next *Fetch
+}
+
+// ValidPkgPath reports whether s is ident ('/' ident)*.
+func ValidPkgPath(s bytes) bool {
+  var n i64 = len(s)
+  if n == 0 || load8(ptr(s)) == 47 || load8((ptr(s) + n) - 1) == 47 {
+    return false
+  }
+  var segStart bool = true
+  var i i64 = 0
+  while i < n {
+    var c i64 = load8(ptr(s) + i)
+    if c == 47 {
+      if segStart {
+        return false
+      }
+      segStart = true
+    } else {
+      var alpha bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+      var digit bool = c >= 48 && c <= 57
+      if segStart && !alpha {
+        return false
+      }
+      if !alpha && !digit {
+        return false
+      }
+      segStart = false
+    }
+    i = i + 1
+  }
+  return !segStart
+}
+
+// ValidHex64 reports whether s is 64 lowercase hex characters.
+func ValidHex64(s bytes) bool {
+  if len(s) != 64 {
+    return false
+  }
+  var i i64 = 0
+  while i < 64 {
+    var c i64 = load8(ptr(s) + i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+// FindFetch returns the Fetch entry for pkg on m, or nil.
+func FindFetch(m *Mod, pkg bytes) *Fetch {
+  var f *Fetch = m.fetches
+  while f != 0 as *Fetch {
+    if ovid/mem.Eq(f.pkg, pkg) {
+      return f
+    }
+    f = f.next
+  }
+  return 0 as *Fetch
+}
+
+// AddFetch validates fe (with raw sha token in fe.sha) and records it on m.
+func AddFetch(m *Mod, fe *Fetch) i64 {
+  var pkg bytes = fe.pkg
+  var url bytes = fe.url
+  var shaTok bytes = fe.sha
+  if !ValidPkgPath(pkg) {
+    var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: fetch: invalid package path ")
+    ovid/mem.WBytes(m.io, b, pkg)
+    LoadErr(m, "mod", 0 as *File, 0, b)
+    return 1
+  }
+  if len(url) < 7 || !ovid/mem.Eq(bytes(ptr(url), 7), "http://") {
+    var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: fetch ")
+    ovid/mem.WBytes(m.io, b, pkg)
+    ovid/mem.WBytes(m.io, b, ": url must start with http://")
+    LoadErr(m, "mod", 0 as *File, 0, b)
+    return 1
+  }
+  var sha bytes = bytes(0, 0)
+  if len(shaTok) > 0 {
+    if len(shaTok) != 71 || !ovid/mem.Eq(bytes(ptr(shaTok), 7), "sha256:") || !ValidHex64(bytes(ptr(shaTok) + 7, 64)) {
+      var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: fetch ")
+      ovid/mem.WBytes(m.io, b, pkg)
+      ovid/mem.WBytes(m.io, b, ": bad checksum; want sha256:<64-hex>")
+      LoadErr(m, "mod", 0 as *File, 0, b)
+      return 1
+    }
+    sha = bytes(ptr(shaTok) + 7, 64)
+  }
+  if FindFetch(m, pkg) != 0 as *Fetch {
+    var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: duplicate fetch for ")
+    ovid/mem.WBytes(m.io, b, pkg)
+    LoadErr(m, "mod", 0 as *File, 0, b)
+    return 1
+  }
+  fe.sha = sha
+  fe.next = m.fetches
+  m.fetches = fe
+  return 0
+}
+
+// ShaHex returns the 64-char lowercase hex SHA-256 of data.
+func ShaHex(io *ovid/io.Cap, data bytes) bytes {
+  var raw i64 = ovid/io.Alloc(io, 32)
+  ovid/sha.Sum(io, data, raw)
+  var hex i64 = ovid/io.Alloc(io, 64)
+  ovid/sha.Hex(hex, raw)
+  return bytes(hex, 64)
+}
+
+func join2(io *ovid/io.Cap, a bytes, b bytes) bytes {
+  var buf *ovid/mem.Buf = ovid/mem.New(io, (len(a) + len(b)) + 2)
+  ovid/mem.WBytes(io, buf, a)
+  ovid/mem.WByte(io, buf, 47)
+  ovid/mem.WBytes(io, buf, b)
+  return ovid/mem.Bytes(buf)
+}
+
+// FetchPkg resolves fe from .ovid/cache/<sha>.ov or over HTTP, verifying checksums.
+func FetchPkg(m *Mod, fe *Fetch) (bytes, i64) {
+  var dotOvid bytes = join2(m.io, m.dir, ".ovid")
+  var cacheDir bytes = join2(m.io, dotOvid, "cache")
+  var cachePath bytes = bytes(0, 0)
+  if len(fe.sha) == 64 {
+    var fileBuf *ovid/mem.Buf = ovid/mem.New(m.io, (len(cacheDir) + 64) + 8)
+    ovid/mem.WBytes(m.io, fileBuf, cacheDir)
+    ovid/mem.WByte(m.io, fileBuf, 47)
+    ovid/mem.WBytes(m.io, fileBuf, fe.sha)
+    ovid/mem.WBytes(m.io, fileBuf, ".ov")
+    cachePath = ovid/mem.Bytes(fileBuf)
+    var cached bytes, ce i64 = ovid/io.ReadFile(m.io, cachePath)
+    if ce == 0 && ovid/mem.Eq(ShaHex(m.io, cached), fe.sha) {
+      return cached, 0
+    }
+  }
+  var c *ovid/http.Client = ovid/http.NewClient(m.io)
+  var rep *ovid/http.Reply = ovid/http.Get(m.io, c, fe.url)
+  if ovid/http.ReplyErr(rep) != 0 || ovid/http.ReplyStatus(rep) != 200 {
+    var b *ovid/mem.Buf = Msg(m.io, "fetch ")
+    ovid/mem.WBytes(m.io, b, fe.pkg)
+    ovid/mem.WBytes(m.io, b, ": ")
+    ovid/mem.WBytes(m.io, b, fe.url)
+    if ovid/http.ReplyErr(rep) != 0 {
+      ovid/mem.WBytes(m.io, b, " (error ")
+      WInt(m.io, b, ovid/http.ReplyErr(rep))
+      ovid/mem.WByte(m.io, b, 41)
+    } else {
+      ovid/mem.WBytes(m.io, b, " (HTTP ")
+      WInt(m.io, b, ovid/http.ReplyStatus(rep))
+      ovid/mem.WByte(m.io, b, 41)
+    }
+    LoadErr(m, "fetch", 0 as *File, 0, b)
+    return bytes(0, 0), 1
+  }
+  var body bytes = ovid/http.ReplyBody(rep)
+  if len(fe.sha) == 64 {
+    if !ovid/mem.Eq(ShaHex(m.io, body), fe.sha) {
+      var b *ovid/mem.Buf = Msg(m.io, "fetch ")
+      ovid/mem.WBytes(m.io, b, fe.pkg)
+      ovid/mem.WBytes(m.io, b, ": checksum mismatch")
+      LoadErr(m, "fetch", 0 as *File, 0, b)
+      return bytes(0, 0), 1
+    }
+    ovid/io.Mkdir(m.io, dotOvid)
+    ovid/io.Mkdir(m.io, cacheDir)
+    ovid/io.WriteFileAtomic(m.io, cachePath, body, 420)
+  }
+  return body, 0
+}

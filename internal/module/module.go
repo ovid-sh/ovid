@@ -159,9 +159,24 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 		return nil, err
 	}
 	m.modSrc = modSrc
+	fetches := map[string]FetchSpec{}
 	for _, ln := range strings.Split(string(modSrc), "\n") {
 		f := strings.Fields(ln)
 		if len(f) == 0 || strings.HasPrefix(f[0], "//") {
+			continue
+		}
+		if f[0] == "fetch" {
+			spec, err := parseFetchLine(f)
+			if err != nil {
+				return nil, err
+			}
+			if _, dup := fetches[spec.Pkg]; dup {
+				return nil, fmt.Errorf("ovid.mod: duplicate fetch for %s", spec.Pkg)
+			}
+			if shipped(spec.Pkg) {
+				return nil, fmt.Errorf("ovid.mod: cannot fetch shipped package %s", spec.Pkg)
+			}
+			fetches[spec.Pkg] = spec
 			continue
 		}
 		if len(f) != 2 {
@@ -218,6 +233,11 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 		paths = append(paths, k)
 	}
 	sort.Strings(paths)
+	for pk := range fetches {
+		if len(byPkg[pk]) > 0 {
+			return nil, fmt.Errorf("ovid.mod: fetched package %s already exists locally", pk)
+		}
+	}
 	have := map[string]bool{}
 	for _, pk := range paths {
 		m.addPackage(pk, byPkg[pk], fromModule)
@@ -240,6 +260,14 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 		}
 		sort.Strings(need)
 		for _, pk := range need {
+			if spec, ok := fetches[pk]; ok {
+				src, err := fetchPackage(root, spec)
+				if err != nil {
+					return nil, err
+				}
+				m.addPackage(pk, []*File{{Path: "fetch:" + pk + ".ov", Src: src}}, fromRemote)
+				continue
+			}
 			files := stdFiles(pk)
 			if len(files) == 0 {
 				continue
@@ -363,6 +391,7 @@ func stdFiles(pkg string) []*File {
 const (
 	fromModule    = iota // the module's own directories
 	fromToolchain        // the standard library built into ovid
+	fromRemote           // fetched via HTTP from ovid.mod fetch
 )
 
 // shipped reports whether the toolchain ships a package of this path.

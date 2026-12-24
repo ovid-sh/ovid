@@ -212,7 +212,7 @@ func DocNameTok(t *Target, old bytes) bytes {
 // AddSplice records tok (expected to equal r.t.name in file f) in (f.ord, off) order.
 // Returns 1 if inserted, 0 if duplicate, -1 if f is in std.
 func AddSplice(r *Ren, f *ovid/parse.File, tok bytes) i64 {
-  if f.std != 0 {
+  if f.std != 0 || (len(f.rel) >= 6 && ovid/mem.Eq(bytes(ptr(f.rel), 6), "fetch:")) {
     return -1
   }
   var old bytes = r.t.name

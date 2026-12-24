@@ -140,7 +140,7 @@ cmp /tmp/s1 /tmp/s2                        # byte-identical
 
 The two compilers emit byte-identical binaries for the same source, and
 `go test ./internal/tool -run TestSelfHost` checks it. The self-hosted
-compiler is about 201 KB (adding `ovid rename`, `Reload`, and `Flock` added 11 KB on top of the 190 KB baseline), and `TestSelfHostSize` fails if it outgrows its
+compiler is about 234 KB (adding `ovid.mod` `fetch` with `ovid/http` and UDP DNS added 33 KB on top of the 201 KB baseline), and `TestSelfHostSize` fails if it outgrows its
 budget. On starship (Ryzen 7 8745HS, 2026-10-04) it built `prog/` in 9 ms,
 against 27 ms for the Go one, and a generated program of 100,000 funcs
 (300,000 lines) in 0.57 s against 2.25 s. One command measures all of it:
@@ -212,5 +212,5 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-No TLS/HTTPS, no URL imports, no package
-server. See `COMMITMENTS.md`.
+No TLS/HTTPS, no package server (`ovid.mod` `fetch` resolves remote `http://`
+packages). See `COMMITMENTS.md`.

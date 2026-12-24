@@ -35,6 +35,7 @@ type Mod struct {
   nmissing i64
   missing i64
   hint *ovid/mem.Buf
+  fetches *Fetch
 }
 
 // Cmp compares byte strings like Go's < on strings: -1, 0, or 1.
@@ -119,6 +120,10 @@ func ReadMod(m *Mod, src bytes, std bytes) i64 {
     var f0n i64 = 0
     var f1 i64 = 0
     var f1n i64 = 0
+    var f2 i64 = 0
+    var f2n i64 = 0
+    var f3 i64 = 0
+    var f3n i64 = 0
     var j i64 = ls
     while j < le {
       while j < le && IsSpace(load8(ptr(src) + j)) {
@@ -135,13 +140,31 @@ func ReadMod(m *Mod, src bytes, std bytes) i64 {
         } else if nf == 1 {
           f1 = ptr(src) + fs
           f1n = j - fs
+        } else if nf == 2 {
+          f2 = ptr(src) + fs
+          f2n = j - fs
+        } else if nf == 3 {
+          f3 = ptr(src) + fs
+          f3n = j - fs
         }
         nf = nf + 1
       }
     }
     var comment bool = f0n >= 2 && load8(f0) == 47 && load8(f0 + 1) == 47
     if nf != 0 && !comment {
-      if nf != 2 {
+      if ovid/mem.Eq(bytes(f0, f0n), "fetch") {
+        if nf != 3 && nf != 4 {
+          var fb *ovid/mem.Buf = Msg(m.io, "ovid.mod: bad fetch line ")
+          WStr(m.io, fb, src[ls:le])
+          LoadErr(m, "mod", 0 as *File, 0, fb)
+        } else {
+          var fe *Fetch = ovid/io.Alloc(m.io, sizeof(Fetch)) as *Fetch
+          fe.pkg = bytes(f1, f1n)
+          fe.url = bytes(f2, f2n)
+          fe.sha = bytes(f3, f3n)
+          AddFetch(m, fe)
+        }
+      } else if nf != 2 {
         var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: bad line ")
         WStr(m.io, b, src[ls:le])
         ovid/mem.WBytes(m.io, b, "; want `module <name>` or `entry <pkg>`")
@@ -493,13 +516,6 @@ func StdPass(m *Mod) i64 {
   if cnt == 0 {
     return 0
   }
-  if len(m.std) == 0 {
-    var b *ovid/mem.Buf = Msg(m.io, "module imports ")
-    ovid/mem.WBytes(m.io, b, need.path)
-    ovid/mem.WBytes(m.io, b, " and no standard library was given; pass --std <dir> (the directory holding ovid/io and ovid/mem)")
-    LoadErr(m, "no_std", 0 as *File, 0, b)
-    return 0
-  }
   var sorted *Pkg = 0 as *Pkg
   while need != 0 as *Pkg {
     var nx *Pkg = need.next
@@ -518,41 +534,71 @@ func StdPass(m *Mod) i64 {
   }
   while sorted != 0 as *Pkg {
     var nxt *Pkg = sorted.next
-    var dir i64 = Path(m.io, m.std, sorted.path)
-    var e *File = ListDir(m.io, dir)
-    var files *File = 0 as *File
-    while e != 0 as *File {
-      var en *File = e.next
-      if !EntIsDir(m.io, dir, e) && HasOvSuffix(e.rel) {
-        var full i64 = Path(m.io, bytes(dir, ovid/io.CLen(dir)), e.rel)
-        var src bytes, re i64 = ovid/io.ReadFile(m.io, bytes(full, ovid/io.CLen(full)))
-        if re == 0 {
-          var f *File = ovid/io.Alloc(m.io, sizeof(File)) as *File
-          var t i64 = Cat(m.io, "std:", sorted.path)
-          f.rel = bytes(Path(m.io, bytes(t, 4 + len(sorted.path)), e.rel), (5 + len(sorted.path)) + len(e.rel))
-          // Shown as std:<pkg>/<file>, as the Go toolchain shows it.
-          f.disp = f.rel
-          f.src = src
-          f.std = 1
-          files = InsertByName(files, f)
-        }
+    var fe *Fetch = FindFetch(m, sorted.path)
+    if fe != 0 as *Fetch {
+      var rsrc bytes, rerr i64 = FetchPkg(m, fe)
+      if rerr != 0 {
+        return 0
       }
-      e = en
-    }
-    if files == 0 as *File {
-      if m.nmissing % 64 == 0 {
-        var nm i64 = ovid/io.Alloc(m.io, (m.nmissing + 64) * 16)
-        ovid/mem.CopyN(nm, m.missing, m.nmissing * 16)
-        m.missing = nm
+      var rf *File = ovid/io.Alloc(m.io, sizeof(File)) as *File
+      var rpb *ovid/mem.Buf = Msg(m.io, "fetch:")
+      ovid/mem.WBytes(m.io, rpb, sorted.path)
+      ovid/mem.WBytes(m.io, rpb, ".ov")
+      rf.rel = ovid/mem.Bytes(rpb)
+      rf.disp = rf.rel
+      rf.src = rsrc
+      rf.std = 0
+      var k3 *Pkg = GroupFor(m, sorted.path)
+      k3.std = 0
+      k3.files = rf
+      AddPackage(m, k3)
+      if m.nerr != 0 {
+        return 0
       }
-      store64(m.missing + (m.nmissing * 16), ptr(sorted.path))
-      store64(m.missing + (m.nmissing * 16) + 8, len(sorted.path))
-      m.nmissing = m.nmissing + 1
     } else {
-      var k2 *Pkg = GroupFor(m, sorted.path)
-      k2.std = 1
-      k2.files = files
-      AddPackage(m, k2)
+      if len(m.std) == 0 {
+        var b *ovid/mem.Buf = Msg(m.io, "module imports ")
+        ovid/mem.WBytes(m.io, b, sorted.path)
+        ovid/mem.WBytes(m.io, b, " and no standard library was given; pass --std <dir> (the directory holding ovid/io and ovid/mem)")
+        LoadErr(m, "no_std", 0 as *File, 0, b)
+        return 0
+      }
+      var dir i64 = Path(m.io, m.std, sorted.path)
+      var e *File = ListDir(m.io, dir)
+      var files *File = 0 as *File
+      while e != 0 as *File {
+        var en *File = e.next
+        if !EntIsDir(m.io, dir, e) && HasOvSuffix(e.rel) {
+          var full i64 = Path(m.io, bytes(dir, ovid/io.CLen(dir)), e.rel)
+          var src bytes, re i64 = ovid/io.ReadFile(m.io, bytes(full, ovid/io.CLen(full)))
+          if re == 0 {
+            var f *File = ovid/io.Alloc(m.io, sizeof(File)) as *File
+            var t i64 = Cat(m.io, "std:", sorted.path)
+            f.rel = bytes(Path(m.io, bytes(t, 4 + len(sorted.path)), e.rel), (5 + len(sorted.path)) + len(e.rel))
+            // Shown as std:<pkg>/<file>, as the Go toolchain shows it.
+            f.disp = f.rel
+            f.src = src
+            f.std = 1
+            files = InsertByName(files, f)
+          }
+        }
+        e = en
+      }
+      if files == 0 as *File {
+        if m.nmissing % 64 == 0 {
+          var nm i64 = ovid/io.Alloc(m.io, (m.nmissing + 64) * 16)
+          ovid/mem.CopyN(nm, m.missing, m.nmissing * 16)
+          m.missing = nm
+        }
+        store64(m.missing + (m.nmissing * 16), ptr(sorted.path))
+        store64(m.missing + (m.nmissing * 16) + 8, len(sorted.path))
+        m.nmissing = m.nmissing + 1
+      } else {
+        var k2 *Pkg = GroupFor(m, sorted.path)
+        k2.std = 1
+        k2.files = files
+        AddPackage(m, k2)
+      }
     }
     sorted = nxt
   }
@@ -647,6 +693,23 @@ func Load(io *ovid/io.Cap, dir bytes, std bytes, notests bool) *Mod {
   }
   var root i64 = Cat(io, dir, bytes(0, 0))
   Walk(m, root, bytes(0, 0))
+  var fe *Fetch = m.fetches
+  while fe != 0 as *Fetch {
+    if StdHas(m, fe.pkg) {
+      var sb *ovid/mem.Buf = Msg(io, "ovid.mod: cannot fetch shipped package ")
+      ovid/mem.WBytes(io, sb, fe.pkg)
+      LoadErr(m, "mod", 0 as *File, 0, sb)
+    } else if HavePkg(m, fe.pkg) {
+      var cb *ovid/mem.Buf = Msg(io, "ovid.mod: fetched package ")
+      ovid/mem.WBytes(io, cb, fe.pkg)
+      ovid/mem.WBytes(io, cb, " already exists locally")
+      LoadErr(m, "mod", 0 as *File, 0, cb)
+    }
+    fe = fe.next
+  }
+  if m.nerr != 0 {
+    return m
+  }
   var k *Pkg = m.pkgs
   while k != 0 as *Pkg {
     AddPackage(m, k)
@@ -688,6 +751,7 @@ func Reload(m *Mod) *Mod {
   nm.entry = m.entry
   nm.std = m.std
   nm.modsrc = m.modsrc
+  nm.fetches = m.fetches
   nm.out = ovid/mem.New(m.io, 4096)
   var ptail *Pkg = 0 as *Pkg
   var k *Pkg = m.pkgs
