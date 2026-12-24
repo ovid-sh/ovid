@@ -175,8 +175,16 @@ func main() {
 		a := parse(cmd, argv, []string{"C"}, []string{"facts"})
 		os.Exit(tool.Check(dirArg(a, 0), a.bools["facts"], w))
 	case "build":
-		a := parse(cmd, argv, []string{"C", "o"}, nil)
-		os.Exit(tool.Build(dirArg(a, 0), a.vals["o"], w))
+		a := parse(cmd, argv, []string{"C", "o", "verify-timeout", "z3"}, []string{"verify-elide"})
+		o := tool.BuildOpts{
+			Out:         a.vals["o"],
+			VerifyElide: a.bools["verify-elide"],
+			Z3Path:      a.vals["z3"],
+		}
+		if v, ok := a.vals["verify-timeout"]; ok {
+			o.VerifyTimeout = parseTimeoutMS(cmd, "--verify-timeout", v)
+		}
+		os.Exit(tool.BuildWith(dirArg(a, 0), o, w))
 	case "run":
 		a := parse(cmd, argv, []string{"C", "timeout", "max-output"}, []string{"json", "no-confine"})
 		o := tool.RunOpts{JSON: a.bools["json"], NoConfine: a.bools["no-confine"]}

@@ -19,6 +19,7 @@ import (
 	"ovid/internal/compile"
 	"ovid/internal/ir"
 	"ovid/internal/module"
+	"ovid/internal/verify"
 )
 
 // Exit codes.
@@ -171,14 +172,32 @@ func DefaultOut(m *module.Module) string {
 
 // compileTo compiles p and writes the program to out.
 func compileTo(m *module.Module, p *ir.Program, out string) (*compile.Output, error) {
-	o, err := compile.CompileAll(p)
+	return compileToOpts(m, p, out, compile.CompileOpts{})
+}
+
+func compileToOpts(m *module.Module, p *ir.Program, out string, opts compile.CompileOpts) (*compile.Output, error) {
+	o, err := compile.CompileAllOpts(p, opts)
 	if err != nil {
 		return nil, err
 	}
 	return o, module.ReplaceFile(out, o.Bin, 0o755)
 }
 
+// BuildOpts configures `ovid build`.
+type BuildOpts struct {
+	Out           string
+	VerifyElide   bool
+	VerifyTimeout int // per-VC Z3 timeout in ms (0 = default 2000ms)
+	Z3Path        string
+}
+
 func Build(dir, out string, w io.Writer) int {
+	return BuildWith(dir, BuildOpts{Out: out}, w)
+}
+
+// BuildWith compiles a module with optional passes and writes the ELF binary
+// and JSON build receipt.
+func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	m, err := loadBuild(dir)
 	if err != nil {
 		return fail(w, "load", err.Error(), "")
@@ -189,10 +208,45 @@ func Build(dir, out string, w io.Writer) int {
 		emit(w, map[string]any{"ok": false, "errors": len(c.diags)})
 		return ExitFail
 	}
+	out := opts.Out
 	if out == "" {
 		out = DefaultOut(m)
 	}
-	o, err := compileTo(m, serveProgram(m.Prog), out)
+	prog := serveProgram(m.Prog)
+	var cOpts compile.CompileOpts
+	var elideReceipt map[string]any
+	if opts.VerifyElide {
+		vt0 := time.Now()
+		ms, err := verify.ExtractModuleSpecs(m)
+		if err != nil {
+			return fail(w, "spec", err.Error(), "check @requires, @ensures, @invariant, and @assert comment syntax")
+		}
+		z3Path, err := verify.FindZ3(opts.Z3Path)
+		if err != nil {
+			return fail(w, "verify", err.Error(), "install z3, set OVID_Z3, or pass --z3 <path>")
+		}
+		plan, err := verify.ComputeElisions(m, ms, prog, prog.Entry+".main", verify.Options{
+			Z3Path:    z3Path,
+			TimeoutMS: opts.VerifyTimeout,
+		})
+		if err != nil {
+			return fail(w, "verify", err.Error(), "")
+		}
+		cOpts.ElideFuncs = plan.Funcs
+		elidedFuncs := plan.ElidedFuncs
+		if elidedFuncs == nil {
+			elidedFuncs = []string{}
+		}
+		elideReceipt = map[string]any{
+			"elided_funcs": elidedFuncs,
+			"proved":       plan.Proved,
+			"refuted":      plan.Refuted,
+			"unknown":      plan.Unknown,
+			"skipped":      plan.Skipped,
+			"ms":           time.Since(vt0).Milliseconds(),
+		}
+	}
+	o, err := compileToOpts(m, prog, out, cOpts)
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
 	}
@@ -201,6 +255,10 @@ func Build(dir, out string, w io.Writer) int {
 	r := map[string]any{"ok": true, "output": out, "bytes": len(o.Bin), "syscalls": o.Syscalls}
 	if o.SyscallsUnknown > 0 {
 		r["syscalls_unknown"] = o.SyscallsUnknown
+	}
+	if elideReceipt != nil {
+		elideReceipt["elided_checks"] = o.ElidedChecks
+		r["verify_elide"] = elideReceipt
 	}
 	emit(w, r)
 	return ExitOK

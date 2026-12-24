@@ -3,7 +3,9 @@ package tool
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -428,6 +430,148 @@ func main(io *ovid/io.Cap) i64 {
 		}
 		if string(gotSrc) != orig {
 			t.Fatalf("file should be unchanged on disk")
+		}
+	})
+}
+
+func TestBuildVerifyElide(t *testing.T) {
+	t.Run("elides_proved_keeps_unproved_traps", func(t *testing.T) {
+		needZ3(t)
+		src := `package demo
+import ovid/io
+
+const Dig [4]i64 = {10, 20, 30, 40}
+
+// @ensures result >= 0 && result <= 400
+func SumSafe(s bytes) i64 {
+  var acc i64 = 0
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(s) && i <= 4
+  // @invariant 0 <= acc && acc <= i * 40
+  while i < len(s) {
+    if i >= 4 {
+      break
+    }
+    var b i64 = s[i]
+    if b >= 0 && b < 4 {
+      acc = acc + Dig[b]
+    }
+    i = i + 1
+  }
+  return acc
+}
+
+func Boom(x i64) i64 {
+  return x + 1
+}
+
+func main(io *ovid/io.Cap) i64 {
+  if ovid/io.Argc(io) > 1 {
+    return Boom(9223372036854775807)
+  }
+  var total i64 = SumSafe("\x00\x01\x02\x03")
+  ovid/io.PrintInt(io, total)
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": src})
+		defOut := filepath.Join(t.TempDir(), "def.bin")
+		elideOut := filepath.Join(t.TempDir(), "elide.bin")
+
+		var defBuf bytes.Buffer
+		if code := Build(dir, defOut, &defBuf); code != ExitOK {
+			t.Fatalf("default Build exit=%d, out:\n%s", code, defBuf.String())
+		}
+		defSum := last(t, defBuf.String())
+		if _, has := defSum["verify_elide"]; has {
+			t.Fatalf("default Build should not emit verify_elide receipt: %v", defSum)
+		}
+
+		var elideBuf bytes.Buffer
+		if code := BuildWith(dir, BuildOpts{Out: elideOut, VerifyElide: true}, &elideBuf); code != ExitOK {
+			t.Fatalf("BuildWith --verify-elide exit=%d, out:\n%s", code, elideBuf.String())
+		}
+		elideSum := last(t, elideBuf.String())
+		ve, ok := elideSum["verify_elide"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing verify_elide in receipt: %v", elideSum)
+		}
+		t.Logf("verify_elide receipt: %v", ve)
+
+		defBytes := int(defSum["bytes"].(float64))
+		elideBytes := int(elideSum["bytes"].(float64))
+		if elideBytes >= defBytes {
+			t.Fatalf("expected elided binary (%d B) < default binary (%d B)", elideBytes, defBytes)
+		}
+		if elidedChecks := int(ve["elided_checks"].(float64)); elidedChecks <= 0 {
+			t.Fatalf("expected elided_checks > 0, got %d", elidedChecks)
+		}
+		var hasSumSafe, hasBoom bool
+		for _, fn := range ve["elided_funcs"].([]any) {
+			switch fn.(string) {
+			case "fn:demo.SumSafe":
+				hasSumSafe = true
+			case "fn:demo.Boom":
+				hasBoom = true
+			}
+		}
+		if !hasSumSafe {
+			t.Fatalf("expected fn:demo.SumSafe in elided_funcs: %v", ve["elided_funcs"])
+		}
+		if hasBoom {
+			t.Fatalf("unproved fn:demo.Boom must NOT be in elided_funcs: %v", ve["elided_funcs"])
+		}
+
+		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			return
+		}
+		gotDef, err := exec.Command(defOut).Output()
+		if err != nil {
+			t.Fatalf("run default binary: %v", err)
+		}
+		gotElide, err := exec.Command(elideOut).Output()
+		if err != nil {
+			t.Fatalf("run elided binary: %v", err)
+		}
+		t.Logf("default bytes=%d elided bytes=%d", defBytes, elideBytes)
+		if string(gotDef) != "100" || string(gotElide) != string(gotDef) {
+			t.Fatalf("stdout mismatch: default=%q elided=%q", gotDef, gotElide)
+		}
+
+		// Boom is unproved so its overflow check MUST still trap (SIGILL) even in elided build.
+		err = exec.Command(elideOut, "trap").Run()
+		if err == nil {
+			t.Fatalf("expected Boom overflow in elided binary to trap, exited 0")
+		}
+	})
+
+	t.Run("bad_spec_fails_without_output", func(t *testing.T) {
+		dir := mkmod(t, map[string]string{
+			"demo/main.ov": `package demo
+import ovid/io
+
+// @requires x +
+func Bad(x i64) i64 {
+  return x
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return Bad(0)
+}
+`,
+		})
+		outPath := filepath.Join(t.TempDir(), "bad.bin")
+		var buf bytes.Buffer
+		code := BuildWith(dir, BuildOpts{Out: outPath, VerifyElide: true}, &buf)
+		if code != ExitFail {
+			t.Fatalf("expected ExitFail, got %d; out:\n%s", code, buf.String())
+		}
+		sum := last(t, buf.String())
+		if sum["ok"] != false || sum["error"] != "spec" {
+			t.Fatalf("expected error:spec, got: %v", sum)
+		}
+		if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+			t.Fatalf("expected no binary written on spec failure, stat err=%v", err)
 		}
 	})
 }

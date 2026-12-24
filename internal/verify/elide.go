@@ -1,0 +1,213 @@
+package verify
+
+import (
+	"sort"
+
+	"ovid/internal/ir"
+	"ovid/internal/module"
+)
+
+// ElisionPlan records which reachable functions may soundly elide runtime
+// overflow and bounds checks, along with verification tallies.
+type ElisionPlan struct {
+	Funcs       map[string]bool // fn.ID -> safe to elide
+	ElidedFuncs []string        // sorted fn.IDs in Funcs
+	Proved      int
+	Refuted     int
+	Unknown     int
+	Skipped     int
+}
+
+type modFuncPair struct {
+	pkg *ir.Package
+	fn  *ir.Func
+}
+
+// ComputeElisions verifies reachable functions in prog (matched against m)
+// and computes the axiom-free, precondition-safe set of functions whose
+// runtime overflow and bounds checks can be soundly elided.
+// rootKey is "pkg.func" (typically prog.Entry + ".main").
+func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKey string, opts Options) (*ElisionPlan, error) {
+	if ms == nil {
+		var err error
+		ms, err = ExtractModuleSpecs(m)
+		if err != nil {
+			return nil, err
+		}
+	}
+	z3Path, err := FindZ3(opts.Z3Path)
+	if err != nil {
+		return nil, err
+	}
+	opts.Z3Path = z3Path
+	if opts.TimeoutMS <= 0 {
+		opts.TimeoutMS = 2000
+	}
+
+	if prog == nil {
+		prog = m.Prog
+	}
+	if rootKey == "" {
+		rootKey = prog.Entry + ".main"
+	}
+
+	// Build reachability and call graph over prog from rootKey.
+	progFuncs := map[string]*ir.Func{}
+	progPkgOf := map[string]string{}
+	for i := range prog.Packages {
+		pkg := &prog.Packages[i]
+		for fi := range pkg.Funcs {
+			key := pkg.Path + "." + pkg.Funcs[fi].Name
+			progFuncs[key] = &pkg.Funcs[fi]
+			progPkgOf[key] = pkg.Path
+		}
+	}
+
+	live := map[string]bool{}
+	callees := map[string]map[string]bool{}
+	callers := map[string]map[string]bool{}
+	work := []string{rootKey}
+	for len(work) > 0 {
+		key := work[len(work)-1]
+		work = work[:len(work)-1]
+		fn := progFuncs[key]
+		if live[key] || fn == nil {
+			continue
+		}
+		live[key] = true
+		pkgPath := progPkgOf[key]
+		if callees[key] == nil {
+			callees[key] = map[string]bool{}
+		}
+		for _, st := range fn.Body {
+			if st == nil {
+				continue
+			}
+			st.Walk(func(n *ir.Node) {
+				if n == nil || n.Op != "call" {
+					return
+				}
+				cp := n.Pkg
+				if cp == "" {
+					cp = pkgPath
+				}
+				ck := cp + "." + n.Func
+				callees[key][ck] = true
+				if callers[ck] == nil {
+					callers[ck] = map[string]bool{}
+				}
+				callers[ck][key] = true
+				if !live[ck] {
+					work = append(work, ck)
+				}
+			})
+		}
+	}
+
+	plan := &ElisionPlan{
+		Funcs: map[string]bool{},
+	}
+
+	// Map module funcs (which ms keys on and vcgen verifies) and run verification
+	// on reachable ones in deterministic order.
+	keyToMod := map[string]modFuncPair{}
+	bodyProved := map[string]bool{}
+	for pi := range m.Prog.Packages {
+		pkg := &m.Prog.Packages[pi]
+		for fi := range pkg.Funcs {
+			fn := &pkg.Funcs[fi]
+			key := pkg.Path + "." + fn.Name
+			keyToMod[key] = modFuncPair{pkg: pkg, fn: fn}
+			if !live[key] {
+				continue
+			}
+			res, err := VerifyFunc(m, ms, pkg, fn, opts)
+			if err != nil {
+				return nil, err
+			}
+			switch res.Status {
+			case "proved":
+				plan.Proved++
+				bodyProved[key] = true
+			case "refuted":
+				plan.Refuted++
+			case "unknown":
+				plan.Unknown++
+			case "skipped":
+				plan.Skipped++
+			}
+		}
+	}
+
+	// Fixed-point axiom-free closure: a proved body calling a callee whose
+	// @ensures was NOT proved cannot rely on that unverified axiom for elision.
+	for changed := true; changed; {
+		changed = false
+		for key, ok := range bodyProved {
+			if !ok {
+				continue
+			}
+			for ck := range callees[key] {
+				pair, exists := keyToMod[ck]
+				if !exists {
+					continue
+				}
+				sp := ms.Funcs[pair.fn]
+				if sp != nil && len(sp.Ensures) > 0 && !bodyProved[ck] {
+					bodyProved[key] = false
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	// Fixed-point precondition-safe closure: a function with @requires may only
+	// elide checks if it is not the program entry point AND every reachable
+	// caller is itself safe (so the caller actually verified the call's @requires).
+	safe := map[string]bool{}
+	for key, ok := range bodyProved {
+		if ok {
+			safe[key] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for key, ok := range safe {
+			if !ok {
+				continue
+			}
+			pair := keyToMod[key]
+			sp := ms.Funcs[pair.fn]
+			if sp == nil || len(sp.Requires) == 0 {
+				continue
+			}
+			if key == rootKey {
+				safe[key] = false
+				changed = true
+				continue
+			}
+			for caller := range callers[key] {
+				if !safe[caller] {
+					safe[key] = false
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	for key, ok := range safe {
+		if !ok {
+			continue
+		}
+		fn := keyToMod[key].fn
+		if fn.ID == "" {
+			continue
+		}
+		plan.Funcs[fn.ID] = true
+		plan.ElidedFuncs = append(plan.ElidedFuncs, fn.ID)
+	}
+	sort.Strings(plan.ElidedFuncs)
+	return plan, nil
+}

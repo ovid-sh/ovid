@@ -59,7 +59,7 @@ Change code (or edit the .ov files directly; both are fine):
   ovid rename <id|name> <new>  rename a decl and all its uses
   ovid move <id|name>... <pkg> move funcs/types/consts to another package
 
-Also: ovid build [-o out], ovid dump (program as JSON), ovid version
+Also: ovid build [-o out] [--verify-elide], ovid dump (program as JSON), ovid version
 (commit and binary hash: which ovid is this?), ovid help <topic>.
 All commands take -C <dir> (default: the module containing the cwd).
 
@@ -291,11 +291,15 @@ ovid check [--facts]
   One {"fact":"error"} line per problem: code, message, id, file, line, col,
   end_line, end_col, source, and when known expected, got, hint. Summary
   last: {"fact":"summary","ok",errors,packages,funcs,revision,ms}.
-ovid build [-o out]          default out: <module>/bin/<module name>;
+ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--z3 path]
+                             default out: <module>/bin/<module name>;
                              _test.ov files are left out (so for run)
   {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
   program can make (reachable from main, plus startup's mmap, exit, write),
-  enough to run it under a filter that allows nothing else.
+  enough to run it under a filter that allows nothing else. With
+  --verify-elide, runs Z3 on reachable functions and omits proved redundant
+  overflow/bounds checks in axiom-free precondition-safe functions, adding
+  verify_elide:{elided_funcs,elided_checks,proved,refuted,unknown,skipped,ms}.
 ovid run [--] [args...]      program stdio and exit code pass through;
                              if the build fails: errors as JSON, exit 125.
   A program run by run or test gets its arguments and stdio and an empty

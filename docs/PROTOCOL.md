@@ -210,7 +210,7 @@ below. Codes:
 | `restore` | no longer produced: a move of several decls is planned in memory and written once | |
 | `bad_pattern` | grep's regexp does not compile | |
 | `verify` | formal verification failed before completion (e.g. Z3 binary missing or solver error), or an edit with `--verify` failed verification (nothing was written) | |
-| `spec` | malformed `@requires`, `@ensures`, `@invariant`, or `@assert` verification comment (nothing was written on `--verify` edits) | |
+| `spec` | malformed `@requires`, `@ensures`, `@invariant`, or `@assert` verification comment (nothing was written on `--verify` edits or `--verify-elide` builds) | |
 | `compile`, `run`, `dump` | the backend, the launch (the program could not be placed or started; see above), or the dump failed | |
 | `init`, `exists` | init could not write, or `ovid.mod` already exists | |
 
@@ -264,6 +264,14 @@ those of the shipped `ovid/io`.
 ```json
 {"ok":true,"output":PATH,"bytes":N,"syscalls":[1,9,60]}
 ```
+
+When `--verify-elide` is passed (with optional `--verify-timeout MS|D` and
+`--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
+overflow and bounds checks in functions whose bodies are proved without
+unproved `@ensures` axioms and whose `@requires` (if any) are proved at all
+reachable call sites, adding `"verify_elide":{"elided_funcs":[...],
+"elided_checks":N,"proved":N,"refuted":N,"unknown":N,"skipped":N,"ms":N}` to
+the receipt (default `build` is unchanged).
 
 `syscalls` are the numbers (Linux x86-64) of the system calls the program
 can make, in increasing order: every `syscall` in a func reachable from

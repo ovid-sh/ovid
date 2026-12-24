@@ -61,21 +61,42 @@ type Output struct {
 	// SyscallsUnknown counts the reachable syscalls whose number is not a
 	// constant, which Syscalls therefore cannot name.
 	SyscallsUnknown int
+	// ElidedChecks counts the runtime overflow and bounds checks omitted
+	// under CompileOpts.ElideFuncs.
+	ElidedChecks int
+}
+
+// CompileOpts configures optional compilation passes. Zero value preserves
+// default byte-identical output with the self-hosted compiler.
+type CompileOpts struct {
+	// ElideFuncs names func IDs (fn.ID) whose runtime overflow and bounds
+	// checks have been formally proved redundant and may be omitted.
+	ElideFuncs map[string]bool
 }
 
 // CompileAll is CompileMap plus the system calls the program can make.
 func CompileAll(p *ir.Program) (*Output, error) {
+	return CompileAllOpts(p, CompileOpts{})
+}
+
+// CompileAllOpts is CompileAll with optional compilation configuration.
+func CompileAllOpts(p *ir.Program, opts CompileOpts) (*Output, error) {
 	// A bytes is two words; the code generator sees only one per value,
 	// in a copy of the tree, since the module's own is read by id after.
 	p = lower.Clone(p)
 	if err := lower.Program(p); err != nil {
 		return nil, err
 	}
-	bin, c, err := compileProg(p)
+	bin, c, err := compileProg(p, opts)
 	if err != nil {
 		return nil, err
 	}
-	o := &Output{Bin: bin, Marks: c.marks, SyscallsUnknown: c.sysUnknown}
+	o := &Output{
+		Bin:             bin,
+		Marks:           c.marks,
+		SyscallsUnknown: c.sysUnknown,
+		ElidedChecks:    c.elidedChecks,
+	}
 	for n := range c.sys {
 		o.Syscalls = append(o.Syscalls, n)
 	}
@@ -83,17 +104,18 @@ func CompileAll(p *ir.Program) (*Output, error) {
 	return o, nil
 }
 
-func compileProg(p *ir.Program) ([]byte, *cg, error) {
+func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
 	if p == nil {
 		return nil, nil, fmt.Errorf("nil program")
 	}
 	c := &cg{
-		prog:      p,
-		strs:      map[string]int{},
-		tables:    map[string]tableRef{},
-		funcLabel: map[string]int{},
-		sigs:      map[string]sig{},
-		pkgs:      map[string]*ir.Package{},
+		prog:       p,
+		strs:       map[string]int{},
+		tables:     map[string]tableRef{},
+		funcLabel:  map[string]int{},
+		sigs:       map[string]sig{},
+		pkgs:       map[string]*ir.Package{},
+		elideFuncs: opts.ElideFuncs,
 		// The startup code maps the heap, exits with main's result, and
 		// writes "out of memory" when the heap is refused.
 		sys: map[int64]bool{1: true, 9: true, 60: true},
@@ -177,16 +199,19 @@ type cg struct {
 	// The last quotient of a local by a constant, kept in qreg (-1 for
 	// none) for the next division of the same local by the same constant,
 	// while the local is not assigned and no label is reached.
-	qreg       int
-	qloc       int
-	qdiv       int64
-	qmark      int  // b.Marks when it was kept; -1 for none
-	qcall      bool // qreg is a temp register, which calls clobber
-	pkg        *ir.Package
-	fn         *ir.Func
-	marks      []Mark
-	sys        map[int64]bool // the numbers of the system calls emitted
-	sysUnknown int            // syscalls whose number is not a constant
+	qreg         int
+	qloc         int
+	qdiv         int64
+	qmark        int  // b.Marks when it was kept; -1 for none
+	qcall        bool // qreg is a temp register, which calls clobber
+	pkg          *ir.Package
+	fn           *ir.Func
+	elideFuncs   map[string]bool // func IDs safe to elide overflow/bounds checks
+	elide        bool            // current func allows check elision
+	elidedChecks int             // number of omitted check instructions
+	marks        []Mark
+	sys          map[int64]bool // the numbers of the system calls emitted
+	sysUnknown   int            // syscalls whose number is not a constant
 }
 
 func (c *cg) mark(id string) {
@@ -372,6 +397,7 @@ func capOff(p *ir.Program, name string) (int32, error) {
 func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
 	c.pkg = pkg
 	c.fn = fn
+	c.elide = c.elideFuncs[fn.ID]
 	c.consts = map[string]int64{}
 	for _, cn := range pkg.Consts {
 		c.consts[cn.Name] = cn.Value
@@ -973,6 +999,10 @@ func (c *cg) emitStmt(s *ir.Node) error {
 		return c.emitStore(s.Addr, s.Val, storeWidth[s.Op], 0)
 	case "chk":
 		// A lowered bounds check: Addr < Val unsigned, or the trap.
+		if c.elide {
+			c.elidedChecks++
+			return nil
+		}
 		if s.Val.Op == "int" && s.Val.Int == math.MinInt64 {
 			// Against 2^63, the sign of Addr says it: cmp with 0 and jl,
 			// in place of the 64-bit immediate.
@@ -1222,7 +1252,7 @@ func (c *cg) arithOpnd(op string, k int, v int64) {
 	switch op {
 	case "add", "sub":
 		c.aluOpnd(aluOf(op), asm.RAX, k, v)
-		c.b.Jo(c.trapLabel("overflow"))
+		c.emitOverflowCheck()
 	case "wadd", "wsub", "and", "or", "xor":
 		c.aluOpnd(aluOf(op), asm.RAX, k, v)
 	case "mul", "wmul":
@@ -1235,7 +1265,7 @@ func (c *cg) arithOpnd(op string, k int, v int64) {
 			c.b.ImulRaxReg(int(v))
 		}
 		if op == "mul" {
-			c.b.Jo(c.trapLabel("overflow"))
+			c.emitOverflowCheck()
 		}
 	case "shl", "shr":
 		if k == kImm {
@@ -1377,22 +1407,32 @@ func magic(d int64) (int64, byte) {
 	}
 }
 
+// emitOverflowCheck emits a conditional jump to the overflow trap unless
+// the current function's checks were proved redundant.
+func (c *cg) emitOverflowCheck() {
+	if c.elide {
+		c.elidedChecks++
+		return
+	}
+	c.b.Jo(c.trapLabel("overflow"))
+}
+
 // arithRcx emits rax = rax op rcx.
 func (c *cg) arithRcx(op string) {
 	switch op {
 	case "add":
 		c.b.AddRaxRcx()
-		c.b.Jo(c.trapLabel("overflow"))
+		c.emitOverflowCheck()
 	case "wadd":
 		c.b.AddRaxRcx()
 	case "sub":
 		c.b.SubRaxRcx()
-		c.b.Jo(c.trapLabel("overflow"))
+		c.emitOverflowCheck()
 	case "wsub":
 		c.b.SubRaxRcx()
 	case "mul":
 		c.b.ImulRaxRcx()
-		c.b.Jo(c.trapLabel("overflow"))
+		c.emitOverflowCheck()
 	case "wmul":
 		c.b.ImulRaxRcx()
 	case "and":
@@ -1843,7 +1883,7 @@ func (c *cg) emitAssign(i int, val *ir.Node) error {
 					c.b.AluMemReg(aluOf(n.Op), disp, asm.RAX)
 				}
 				if n.Op == "add" || n.Op == "sub" {
-					c.b.Jo(c.trapLabel("overflow"))
+					c.emitOverflowCheck()
 				}
 				return nil
 			}
@@ -1957,8 +1997,12 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 		}
 		c.b.MovRegImm64(asm.RCX, 0)
 		c.b.AbsImmLabel(off)
-		c.b.AluRegImm(aluCmp, asm.RAX, int32(cnt))
-		c.b.Jcc(0x83, c.trapLabel("bounds"))
+		if !c.elide {
+			c.b.AluRegImm(aluCmp, asm.RAX, int32(cnt))
+			c.b.Jcc(0x83, c.trapLabel("bounds"))
+		} else {
+			c.elidedChecks++
+		}
 		c.b.LoadMem(64, asm.RCX, asm.RAX|3<<4, 0)
 		return nil
 	case "strlen":
@@ -2037,7 +2081,7 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 			return err
 		}
 		c.b.NegRax()
-		c.b.Jo(c.trapLabel("overflow"))
+		c.emitOverflowCheck()
 		return nil
 	case "bnot":
 		if err := c.emitExpr(n.Arg, lv); err != nil {
@@ -2052,11 +2096,15 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 	case "bload":
 		// A lowered b[i]: b is (Base, Right) and i is Left, simple
 		// operands or field loads, so cmp i, n; jae trap; movzx rax, [p + i].
-		cc, err := c.emitCmp(&ir.Node{Op: "ult", Left: n.Left, Right: n.Right}, lv)
-		if err != nil {
-			return err
+		if !c.elide {
+			cc, err := c.emitCmp(&ir.Node{Op: "ult", Left: n.Left, Right: n.Right}, lv)
+			if err != nil {
+				return err
+			}
+			c.b.Jcc(0x80|(cc^1), c.trapLabel("bounds"))
+		} else {
+			c.elidedChecks++
 		}
-		c.b.Jcc(0x80|(cc^1), c.trapLabel("bounds"))
 		return c.emitLoad(&ir.Node{Op: "load8", Arg: &ir.Node{Op: "add", Left: n.Base, Right: n.Left}}, lv, asm.RAX)
 	case "bswap16", "bswap32", "bswap64":
 		if err := c.emitExpr(n.Arg, lv); err != nil {
