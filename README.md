@@ -140,7 +140,7 @@ cmp /tmp/s1 /tmp/s2                        # byte-identical
 
 The two compilers emit byte-identical binaries for the same source, and
 `go test ./internal/tool -run TestSelfHost` checks it. The self-hosted
-compiler is about 170 KB (2026-10-09; the `bytes` lowering added 15 KB on 2026-10-07), and `TestSelfHostSize` fails if it outgrows its
+compiler is about 190 KB (adding `ovid test` and process primitives added 9 KB on top of the 180 KB baseline), and `TestSelfHostSize` fails if it outgrows its
 budget. On starship (Ryzen 7 8745HS, 2026-10-04) it built `prog/` in 9 ms,
 against 27 ms for the Go one, and a generated program of 100,000 funcs
 (300,000 lines) in 0.57 s against 2.25 s. One command measures all of it:

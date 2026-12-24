@@ -15,6 +15,8 @@ type Args struct {
   bad i64
   q i64
   name i64
+  run i64
+  list bool
 }
 
 func ArgEq(io *ovid/io.Cap, i i64, lit bytes) bool {
@@ -37,7 +39,7 @@ func Usage(io *ovid/io.Cap, msg bytes) i64 {
   var b *ovid/mem.Buf = ovid/mem.New(io, 1024)
   ovid/mem.WBytes(io, b, "{\"ok\":false,\"error\":\"usage\",\"message\":")
   ovid/parse.WStr(io, b, msg)
-  ovid/mem.WBytes(io, b, ",\"usage\":\"ovid check [dir] [--std dir] | ovid build [dir] [-o out] [--std dir] | ovid dump [dir] [--std dir] | ovid refs <id|name> [dir] [--name N] [--std dir]; dir defaults to . and may also be given as -C dir; out defaults to <dir>/bin/<module name>; --std names the directory holding the shipped packages (ovid/io, ovid/mem)\"}\n")
+  ovid/mem.WBytes(io, b, ",\"usage\":\"ovid check [dir] [--std dir] | ovid build [dir] [-o out] [--std dir] | ovid dump [dir] [--std dir] | ovid test [dir] [--run substr] [--list] [--std dir] | ovid refs <id|name> [dir] [--name N] [--std dir]; dir defaults to . and may also be given as -C dir; out defaults to <dir>/bin/<module name>; --std names the directory holding the shipped packages (ovid/io, ovid/mem)\"}\n")
   ovid/io.Print(io, bytes(b.data, b.len))
   return 64
 }
@@ -85,12 +87,12 @@ func MkParent(io *ovid/io.Cap, path i64) i64 {
 // DIR, --std DIR, -o OUT when allowOut, and when wantQ the first bare word
 // as the query (a.q) before the dir, and --name N (a.name). a.bad is set
 // (and a message printed) on a usage error.
-func ParseArgs(io *ovid/io.Cap, allowOut bool, wantQ bool) *Args {
+func ParseArgs(io *ovid/io.Cap, allowOut bool, wantQ bool, allowTest bool) *Args {
   var a *Args = ovid/io.Alloc(io, sizeof(Args)) as *Args
   var i i64 = 2
   var n i64 = ovid/io.Argc(io)
   while i < n && a.bad == 0 {
-    var flag bool = ArgEq(io, i, "-C") || ArgEq(io, i, "--std") || (allowOut && ArgEq(io, i, "-o")) || (wantQ && ArgEq(io, i, "--name"))
+    var flag bool = ArgEq(io, i, "-C") || ArgEq(io, i, "--std") || (allowOut && ArgEq(io, i, "-o")) || (wantQ && ArgEq(io, i, "--name")) || (allowTest && ArgEq(io, i, "--run"))
     if flag {
       if i + 1 >= n {
         a.bad = Usage(io, "flag needs a value")
@@ -98,6 +100,8 @@ func ParseArgs(io *ovid/io.Cap, allowOut bool, wantQ bool) *Args {
         a.std = ovid/io.ArgC(io, i + 1)
       } else if ArgEq(io, i, "-o") {
         a.out = ovid/io.ArgC(io, i + 1)
+      } else if ArgEq(io, i, "--run") {
+        a.run = ovid/io.ArgC(io, i + 1)
       } else if ArgEq(io, i, "--name") {
         a.name = ovid/io.ArgC(io, i + 1)
         if ovid/io.CLen(a.name) == 0 {
@@ -110,6 +114,9 @@ func ParseArgs(io *ovid/io.Cap, allowOut bool, wantQ bool) *Args {
         a.dir = ovid/io.ArgC(io, i + 1)
       }
       i = i + 2
+    } else if allowTest && ArgEq(io, i, "--list") {
+      a.list = true
+      i = i + 1
     } else if load8(ovid/io.ArgC(io, i)) == 45 {
       a.bad = Usage(io, bytes(ovid/io.ArgC(io, i), ovid/io.CLen(ovid/io.ArgC(io, i))))
     } else if wantQ && a.q == 0 {
@@ -148,7 +155,7 @@ func LoadArgs(io *ovid/io.Cap, a *Args, build bool) *ovid/parse.Mod {
 }
 
 func CmdCheck(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, false, false)
+  var a *Args = ParseArgs(io, false, false, false)
   if a.bad != 0 {
     return a.bad
   }
@@ -163,7 +170,7 @@ func CmdCheck(io *ovid/io.Cap) i64 {
 }
 
 func CmdDump(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, false, false)
+  var a *Args = ParseArgs(io, false, false, false)
   if a.bad != 0 {
     return a.bad
   }
@@ -177,7 +184,7 @@ func CmdDump(io *ovid/io.Cap) i64 {
 }
 
 func CmdBuild(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, true, false)
+  var a *Args = ParseArgs(io, true, false, false)
   if a.bad != 0 {
     return a.bad
   }
@@ -251,6 +258,9 @@ func main(io *ovid/io.Cap) i64 {
   if ArgEq(io, 1, "dump") {
     return CmdDump(io)
   }
+  if ArgEq(io, 1, "test") {
+    return CmdTest(io)
+  }
   if ArgEq(io, 1, "refs") {
     return CmdRefs(io)
   }
@@ -258,6 +268,6 @@ func main(io *ovid/io.Cap) i64 {
   var b *ovid/mem.Buf = ovid/mem.New(io, 256)
   ovid/mem.WBytes(io, b, "unknown command ")
   ovid/mem.WBytes(io, b, bytes(cmd, ovid/io.CLen(cmd)))
-  ovid/mem.WBytes(io, b, "; commands: check build dump refs")
+  ovid/mem.WBytes(io, b, "; commands: check build dump test refs")
   return Usage(io, bytes(b.data, b.len))
 }

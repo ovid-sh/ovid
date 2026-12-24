@@ -1092,3 +1092,8 @@ func WaitSignal(status i64) i64 {
 func Kill(io *Cap, pid i64, sig i64) i64 {
   return Code(syscall(SYS_KILL, pid, sig, 0, 0, 0, 0))
 }
+
+// Getpid returns the calling process's PID.
+func Getpid(io *Cap) i64 {
+  return syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0)
+}

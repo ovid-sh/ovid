@@ -2,8 +2,10 @@ package tool
 
 import (
 	"bytes"
+	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -161,6 +163,132 @@ func TestProcessPrimitives(t *testing.T) {
 		out, err := exec.Command(bin, "enoent").CombinedOutput()
 		if err != nil {
 			t.Fatalf("enoent subcommand failed: %v\n%s", err, out)
+		}
+	})
+}
+
+func parseJSONLines(t *testing.T, out []byte) []map[string]any {
+	t.Helper()
+	var recs []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid json line %q: %v\nfull output:\n%s", line, err, out)
+		}
+		recs = append(recs, m)
+	}
+	return recs
+}
+
+func TestSelfHostedTestCommand(t *testing.T) {
+	self := filepath.Join(t.TempDir(), "ovid-self")
+	var buildOut bytes.Buffer
+	if code := Build("../../prog", self, &buildOut); code != ExitOK {
+		t.Fatalf("build self-hosted compiler exit=%d:\n%s", code, buildOut.String())
+	}
+	needExec(t)
+
+	t.Run("self_test_prog", func(t *testing.T) {
+		out, err := exec.Command(self, "test", "../../prog", "--std", "../../std").CombinedOutput()
+		if err != nil {
+			t.Fatalf("self test prog failed: %v\n%s", err, out)
+		}
+		recs := parseJSONLines(t, out)
+		if len(recs) == 0 {
+			t.Fatalf("empty output")
+		}
+		last := recs[len(recs)-1]
+		if last["fact"] != "summary" || last["ok"] != true || last["passed"] != float64(12) || last["failed"] != float64(0) {
+			t.Fatalf("unexpected summary: %v\nfull:\n%s", last, out)
+		}
+	})
+
+	modSrc := `package demo
+import ovid/io
+
+func TestPass(io *ovid/io.Cap) i64 {
+  ovid/io.Print(io, "hello pass\n")
+  return 0
+}
+
+func TestFail(io *ovid/io.Cap) i64 {
+  ovid/io.Print(io, "boom fail\n")
+  return 7
+}
+
+func TestCrash(io *ovid/io.Cap) i64 {
+  ovid/io.Kill(io, ovid/io.Getpid(io), ovid/io.SIGKILL)
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	modDir := mkmod(t, map[string]string{"demo/demo.ov": modSrc})
+
+	t.Run("list", func(t *testing.T) {
+		out, err := exec.Command(self, "test", modDir, "--list", "--std", "../../std").CombinedOutput()
+		if err != nil {
+			t.Fatalf("--list failed: %v\n%s", err, out)
+		}
+		recs := parseJSONLines(t, out)
+		if len(recs) != 4 {
+			t.Fatalf("got %d records, want 4:\n%s", len(recs), out)
+		}
+		last := recs[3]
+		if last["ok"] != true || last["count"] != float64(3) {
+			t.Fatalf("unexpected list summary: %v", last)
+		}
+	})
+
+	t.Run("run_filter", func(t *testing.T) {
+		out, err := exec.Command(self, "test", modDir, "--run", "Pass", "--std", "../../std").CombinedOutput()
+		if err != nil {
+			t.Fatalf("--run Pass failed: %v\n%s", err, out)
+		}
+		recs := parseJSONLines(t, out)
+		if len(recs) != 2 {
+			t.Fatalf("got %d records, want 2:\n%s", len(recs), out)
+		}
+		if recs[0]["id"] != "fn:demo.TestPass" || recs[0]["ok"] != true || recs[0]["output"] != "hello pass\n" {
+			t.Fatalf("unexpected TestPass record: %v", recs[0])
+		}
+		if recs[1]["ok"] != true || recs[1]["passed"] != float64(1) || recs[1]["failed"] != float64(0) {
+			t.Fatalf("unexpected summary: %v", recs[1])
+		}
+	})
+
+	t.Run("pass_fail_crash", func(t *testing.T) {
+		out, err := exec.Command(self, "test", modDir, "--std", "../../std").CombinedOutput()
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit 1, got err=%v\n%s", err, out)
+		}
+		recs := parseJSONLines(t, out)
+		if len(recs) != 4 {
+			t.Fatalf("got %d records, want 4:\n%s", len(recs), out)
+		}
+		byID := map[string]map[string]any{}
+		for _, r := range recs[:3] {
+			id, _ := r["id"].(string)
+			byID[id] = r
+		}
+		if r := byID["fn:demo.TestCrash"]; r["ok"] != false || r["exit"] != float64(-1) || r["signal"] != float64(9) {
+			t.Fatalf("unexpected TestCrash record: %v", r)
+		}
+		if r := byID["fn:demo.TestFail"]; r["ok"] != false || r["exit"] != float64(7) || r["output"] != "boom fail\n" {
+			t.Fatalf("unexpected TestFail record: %v", r)
+		}
+		if r := byID["fn:demo.TestPass"]; r["ok"] != true || r["output"] != "hello pass\n" {
+			t.Fatalf("unexpected TestPass record: %v", r)
+		}
+		sum := recs[3]
+		if sum["fact"] != "summary" || sum["ok"] != false || sum["passed"] != float64(1) || sum["failed"] != float64(2) {
+			t.Fatalf("unexpected summary: %v", sum)
 		}
 	})
 }

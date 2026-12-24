@@ -1,0 +1,343 @@
+package ovid/cli
+
+import ovid/io
+import ovid/mem
+import ovid/parse
+import ovid/check
+import ovid/lower
+import ovid/cg
+
+// TestItem holds one discovered Test* function in sorted id order.
+type TestItem struct {
+  pkg bytes
+  name bytes
+  id bytes
+  file *ovid/parse.File
+  off i64
+  next *TestItem
+}
+
+// IsTestFn reports whether d has signature func Test*(io *ovid/io.Cap) i64.
+func IsTestFn(d *ovid/parse.Decl) bool {
+  if len(d.name) < 4 || !ovid/mem.Eq(bytes(ptr(d.name), 4), "Test") {
+    return false
+  }
+  if d.sub == 0 as *ovid/parse.Decl || d.sub.next != 0 as *ovid/parse.Decl {
+    return false
+  }
+  return ovid/mem.Eq(d.sub.typ, "*ovid/io.Cap") && ovid/mem.Eq(d.typ, "i64") && len(d.typ2) == 0
+}
+
+// HasSubstr reports whether sub occurs anywhere in s.
+func HasSubstr(s bytes, sub bytes) bool {
+  if len(sub) == 0 {
+    return true
+  }
+  var i i64 = 0
+  while i + len(sub) <= len(s) {
+    if ovid/mem.Eq(bytes(ptr(s) + i, len(sub)), sub) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// InsertTest inserts item into head in ascending id order.
+func InsertTest(head *TestItem, item *TestItem) *TestItem {
+  if head == 0 as *TestItem || ovid/parse.Cmp(item.id, head.id) < 0 {
+    item.next = head
+    return item
+  }
+  var cur *TestItem = head
+  while cur.next != 0 as *TestItem && ovid/parse.Cmp(cur.next.id, item.id) <= 0 {
+    cur = cur.next
+  }
+  item.next = cur.next
+  cur.next = item
+  return head
+}
+
+// EmitTestHead writes the common {"fact":"test","id":...,"file":...,"line":... prefix.
+func EmitTestHead(io *ovid/io.Cap, b *ovid/mem.Buf, t *TestItem, scratch i64) i64 {
+  ovid/mem.WBytes(io, b, "{\"fact\":\"test\",\"id\":")
+  ovid/parse.WStr(io, b, t.id)
+  ovid/mem.WBytes(io, b, ",\"file\":")
+  ovid/parse.WStr(io, b, t.file.disp)
+  ovid/mem.WBytes(io, b, ",\"line\":")
+  ovid/parse.WInt(io, b, LineFrom(t.file, t.off, scratch, 0 as *Cursor))
+  return 0
+}
+
+// MakeTestPkg appends a synthetic ovid/testmain package dispatching argc == k+2 to test k.
+func MakeTestPkg(io *ovid/io.Cap, m *ovid/parse.Mod, head *TestItem) i64 {
+  var b *ovid/mem.Buf = ovid/mem.New(io, 1024)
+  ovid/mem.WBytes(io, b, "package ovid/testmain\n\nimport ovid/io\n")
+  var t *TestItem = head
+  while t != 0 as *TestItem {
+    var prev *TestItem = head
+    var seen bool = false
+    while prev != t && !seen {
+      if ovid/mem.Eq(prev.pkg, t.pkg) {
+        seen = true
+      }
+      prev = prev.next
+    }
+    if !seen {
+      ovid/mem.WBytes(io, b, "import ")
+      ovid/mem.WBytes(io, b, t.pkg)
+      ovid/mem.WByte(io, b, 10)
+    }
+    t = t.next
+  }
+  ovid/mem.WBytes(io, b, "\nfunc main(io *ovid/io.Cap) i64 {\n  var ac i64 = ovid/io.Argc(io)\n")
+  var k i64 = 0
+  t = head
+  while t != 0 as *TestItem {
+    ovid/mem.WBytes(io, b, "  if ac == ")
+    ovid/parse.WInt(io, b, k + 2)
+    ovid/mem.WBytes(io, b, " {\n    return ")
+    ovid/mem.WBytes(io, b, t.pkg)
+    ovid/mem.WByte(io, b, 46)
+    ovid/mem.WBytes(io, b, t.name)
+    ovid/mem.WBytes(io, b, "(io)\n  }\n")
+    k = k + 1
+    t = t.next
+  }
+  ovid/mem.WBytes(io, b, "  return 99\n}\n")
+  var f *ovid/parse.File = ovid/io.Alloc(io, sizeof(ovid/parse.File)) as *ovid/parse.File
+  f.rel = "test main"
+  f.disp = f.rel
+  f.src = bytes(b.data, b.len)
+  var p *ovid/parse.P = ovid/parse.NewP(io, f)
+  var one *ovid/parse.Pkg = ovid/parse.ParseFile(p)
+  if p.err != 0 {
+    return 1
+  }
+  var tail *ovid/parse.Pkg = m.pkgs
+  while tail.next != 0 as *ovid/parse.Pkg {
+    tail = tail.next
+  }
+  tail.next = one
+  m.entry = "ovid/testmain"
+  return ovid/parse.IndexFuncs(m)
+}
+
+// RunOneTest runs test idx of bin in a child process and prints its JSON fact line.
+// Returns 0 on pass, 1 on test failure, or -1 if spawning/waiting failed.
+func RunOneTest(io *ovid/io.Cap, bin bytes, idx i64, t *TestItem, scratch i64) i64 {
+  var p *ovid/io.Pipe, pe i64 = ovid/io.PipeOpen(io)
+  if pe != 0 {
+    Fail(io, "run", "pipe")
+    return -1
+  }
+  var pr *ovid/io.File = ovid/io.PipeReader(p)
+  var pw *ovid/io.File = ovid/io.PipeWriter(p)
+  var pid i64, fe i64 = ovid/io.Fork(io)
+  if fe != 0 {
+    ovid/io.Close(pr)
+    ovid/io.Close(pw)
+    Fail(io, "run", "fork")
+    return -1
+  }
+  if pid == 0 {
+    ovid/io.Dup2(io, pw, ovid/io.Stdout(io))
+    ovid/io.Dup2(io, pw, ovid/io.Stderr(io))
+    ovid/io.Close(pr)
+    ovid/io.Close(pw)
+    var ea *ovid/io.ExecArgs = ovid/io.NewArgs(io)
+    ovid/io.AddArg(io, ea, "test")
+    var j i64 = 0
+    while j <= idx {
+      ovid/io.AddArg(io, ea, "t")
+      j = j + 1
+    }
+    ovid/io.Exec(io, bin, ea)
+    return ovid/io.Exit(io, 127)
+  }
+  ovid/io.Close(pw)
+  var out *ovid/mem.Buf = ovid/mem.New(io, 512)
+  var chunk bytes = bytes(ovid/io.Alloc(io, 512), 512)
+  var total i64 = 0
+  var rn i64, re i64 = ovid/io.Read(pr, chunk)
+  while rn > 0 || re == ovid/io.E_INTR {
+    if re == 0 && rn > 0 {
+      total = total + rn
+      if out.len < 4000 {
+        var keep i64 = rn
+        if out.len + keep > 4000 {
+          keep = 4000 - out.len
+        }
+        ovid/mem.WBytes(io, out, bytes(ptr(chunk), keep))
+      }
+    }
+    rn, re = ovid/io.Read(pr, chunk)
+  }
+  ovid/io.Close(pr)
+  var st i64, we i64 = ovid/io.Wait(io, pid)
+  if we != 0 {
+    Fail(io, "run", "wait")
+    return -1
+  }
+  var ok bool = false
+  var code i64 = -1
+  var sig i64 = 0
+  if ovid/io.WaitExited(st) {
+    code = ovid/io.WaitExitCode(st)
+    ok = code == 0
+  } else if ovid/io.WaitSignaled(st) {
+    sig = ovid/io.WaitSignal(st)
+  }
+  var jb *ovid/mem.Buf = ovid/mem.New(io, 512)
+  EmitTestHead(io, jb, t, scratch)
+  if ok {
+    ovid/mem.WBytes(io, jb, ",\"ok\":true")
+  } else {
+    ovid/mem.WBytes(io, jb, ",\"ok\":false,\"exit\":")
+    ovid/parse.WInt(io, jb, code)
+    if sig != 0 {
+      ovid/mem.WBytes(io, jb, ",\"signal\":")
+      ovid/parse.WInt(io, jb, sig)
+    }
+  }
+  if out.len > 0 {
+    if total > 4000 {
+      ovid/mem.WBytes(io, out, "...(truncated)")
+      ovid/mem.WBytes(io, jb, ",\"output_bytes\":")
+      ovid/parse.WInt(io, jb, total)
+    }
+    ovid/mem.WBytes(io, jb, ",\"output\":")
+    ovid/parse.WStr(io, jb, bytes(out.data, out.len))
+  }
+  ovid/mem.WBytes(io, jb, bytes(strptr("}\n"), 2))
+  ovid/io.Print(io, bytes(jb.data, jb.len))
+  if ok {
+    return 0
+  }
+  return 1
+}
+
+// CmdTest implements `ovid test [dir] [--run substr] [--list] [--std dir]`.
+func CmdTest(io *ovid/io.Cap) i64 {
+  var a *Args = ParseArgs(io, false, false, true)
+  if a.bad != 0 {
+    return a.bad
+  }
+  var m *ovid/parse.Mod = LoadArgs(io, a, false)
+  if m == 0 as *ovid/parse.Mod {
+    return 1
+  }
+  if ovid/check.Run(io, m, true) != 0 {
+    return 1
+  }
+  var filter bytes = bytes(0, 0)
+  if a.run != 0 {
+    filter = bytes(a.run, ovid/io.CLen(a.run))
+  }
+  var head *TestItem = 0 as *TestItem
+  var count i64 = 0
+  var pkg *ovid/parse.Pkg = m.pkgs
+  while pkg != 0 as *ovid/parse.Pkg {
+    if pkg.std == 0 {
+      var d *ovid/parse.Decl = pkg.fs
+      while d != 0 as *ovid/parse.Decl {
+        if IsTestFn(d) {
+          var idb *ovid/mem.Buf = ovid/mem.New(io, 64)
+          ovid/mem.WBytes(io, idb, "fn:")
+          ovid/mem.WBytes(io, idb, pkg.path)
+          ovid/mem.WByte(io, idb, 46)
+          ovid/mem.WBytes(io, idb, d.name)
+          var id bytes = bytes(idb.data, idb.len)
+          if len(filter) == 0 || HasSubstr(d.name, filter) || HasSubstr(id, filter) {
+            var it *TestItem = ovid/io.Alloc(io, sizeof(TestItem)) as *TestItem
+            it.pkg = pkg.path
+            it.name = d.name
+            it.id = id
+            it.file = d.file
+            it.off = d.off
+            head = InsertTest(head, it)
+            count = count + 1
+          }
+        }
+        d = d.next
+      }
+    }
+    pkg = pkg.next
+  }
+  if count == 0 {
+    ovid/io.Print(io, "{\"fact\":\"summary\",\"ok\":true,\"passed\":0,\"failed\":0,\"hint\":\"no tests; write `func TestX(io *ovid/io.Cap) i64 { ... return 0 }` in any package\"}\n")
+    return 0
+  }
+  var scratch i64 = ovid/io.Alloc(io, 16)
+  if a.list {
+    var cur *TestItem = head
+    while cur != 0 as *TestItem {
+      var lb *ovid/mem.Buf = ovid/mem.New(io, 256)
+      EmitTestHead(io, lb, cur, scratch)
+      ovid/mem.WBytes(io, lb, bytes(strptr("}\n"), 2))
+      ovid/io.Print(io, bytes(lb.data, lb.len))
+      cur = cur.next
+    }
+    var cb *ovid/mem.Buf = ovid/mem.New(io, 64)
+    ovid/mem.WBytes(io, cb, "{\"ok\":true,\"count\":")
+    ovid/parse.WInt(io, cb, count)
+    ovid/mem.WBytes(io, cb, bytes(strptr("}\n"), 2))
+    ovid/io.Print(io, bytes(cb.data, cb.len))
+    return 0
+  }
+  if MakeTestPkg(io, m, head) != 0 {
+    return Fail(io, "compile", "test main")
+  }
+  var errp i64 = ovid/io.Alloc(io, 8)
+  store64(errp, 0)
+  ovid/lower.Program(io, m)
+  var binBuf *ovid/mem.Buf = ovid/cg.Compile(io, m, errp)
+  if load64(errp) != 0 {
+    var msg *ovid/mem.Buf = load64(errp) as *ovid/mem.Buf
+    return Fail(io, "compile", bytes(msg.data, msg.len))
+  }
+  var pb *ovid/mem.Buf = ovid/mem.New(io, 64)
+  ovid/mem.WBytes(io, pb, "/tmp/ovid-test-")
+  ovid/parse.WInt(io, pb, ovid/io.Getpid(io))
+  var binPath bytes = bytes(pb.data, pb.len)
+  if ovid/io.WriteFileAtomic(io, binPath, bytes(binBuf.data, binBuf.len), 493) != 0 {
+    ovid/io.Unlink(io, binPath)
+    return Fail(io, "write", binPath)
+  }
+  var passed i64 = 0
+  var failed i64 = 0
+  var idx i64 = 0
+  var cur *TestItem = head
+  while cur != 0 as *TestItem {
+    var res i64 = RunOneTest(io, binPath, idx, cur, scratch)
+    if res < 0 {
+      ovid/io.Unlink(io, binPath)
+      return 1
+    }
+    if res == 0 {
+      passed = passed + 1
+    } else {
+      failed = failed + 1
+    }
+    idx = idx + 1
+    cur = cur.next
+  }
+  ovid/io.Unlink(io, binPath)
+  var sb *ovid/mem.Buf = ovid/mem.New(io, 128)
+  ovid/mem.WBytes(io, sb, "{\"fact\":\"summary\",\"ok\":")
+  if failed == 0 {
+    ovid/mem.WBytes(io, sb, "true")
+  } else {
+    ovid/mem.WBytes(io, sb, "false")
+  }
+  ovid/mem.WBytes(io, sb, ",\"passed\":")
+  ovid/parse.WInt(io, sb, passed)
+  ovid/mem.WBytes(io, sb, ",\"failed\":")
+  ovid/parse.WInt(io, sb, failed)
+  ovid/mem.WBytes(io, sb, bytes(strptr("}\n"), 2))
+  ovid/io.Print(io, bytes(sb.data, sb.len))
+  if failed != 0 {
+    return 1
+  }
+  return 0
+}

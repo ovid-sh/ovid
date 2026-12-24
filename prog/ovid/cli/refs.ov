@@ -653,7 +653,7 @@ func NameFail(io *ovid/io.Cap, t *Target, own bytes, second bytes) i64 {
 // decl each use is in, then the JSON last line the Go toolchain's refs
 // prints.
 func CmdRefs(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, false, true)
+  var a *Args = ParseArgs(io, false, true, false)
   if a.bad != 0 {
     return a.bad
   }
