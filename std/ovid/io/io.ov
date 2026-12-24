@@ -39,9 +39,11 @@ const O_TRUNC i64 = 512
 // They are the kernel's errno values. ErrText names the common ones.
 const E_PERM i64 = 1
 const E_NOENT i64 = 2
+const E_SRCH i64 = 3
 const E_INTR i64 = 4
 const E_IO i64 = 5
 const E_BADF i64 = 9
+const E_CHILD i64 = 10
 const E_AGAIN i64 = 11
 const E_ACCES i64 = 13
 const E_EXIST i64 = 17
@@ -49,8 +51,10 @@ const E_NOTDIR i64 = 20
 const E_ISDIR i64 = 21
 const E_INVAL i64 = 22
 const E_NOSPC i64 = 28
+const E_PIPE i64 = 32
 const E_DEADLK i64 = 35
 const O_DIRECTORY i64 = 65536
+const O_CLOEXEC i64 = 524288
 const SYS_GETDENTS64 i64 = 217
 const SYS_GETPID i64 = 39
 const SYS_FSYNC i64 = 74
@@ -63,8 +67,19 @@ const SYS_PWRITE64 i64 = 18
 const SYS_FCNTL i64 = 72
 const SYS_FDATASYNC i64 = 75
 const SYS_FTRUNCATE i64 = 77
+const SYS_DUP2 i64 = 33
+const SYS_FORK i64 = 57
+const SYS_EXECVE i64 = 59
+const SYS_WAIT4 i64 = 61
+const SYS_KILL i64 = 62
+const SYS_PIPE2 i64 = 293
 const F_SETLK i64 = 6
 const F_SETLKW i64 = 7
+
+// WaitNoHang flag and signal numbers, for WaitNoHang and Kill.
+const WNOHANG i64 = 1
+const SIGKILL i64 = 9
+const SIGTERM i64 = 15
 
 // Lock kinds, for Lock: the fcntl record lock types.
 const LOCK_READ i64 = 0
@@ -271,12 +286,16 @@ func ErrText(e i64) bytes {
     return "not permitted"
   } else if e == E_NOENT {
     return "no such file or directory"
+  } else if e == E_SRCH {
+    return "no such process"
   } else if e == E_INTR {
     return "interrupted"
   } else if e == E_IO {
     return "i/o error"
   } else if e == E_BADF {
     return "bad file descriptor"
+  } else if e == E_CHILD {
+    return "no child processes"
   } else if e == E_AGAIN {
     return "try again"
   } else if e == E_ACCES {
@@ -291,6 +310,8 @@ func ErrText(e i64) bytes {
     return "invalid argument"
   } else if e == E_NOSPC {
     return "no space left on device"
+  } else if e == E_PIPE {
+    return "broken pipe"
   } else if e == E_DEADLK {
     return "deadlock avoided"
   }
@@ -882,4 +903,192 @@ func WriteInt(io *Cap, f *File, v i64) i64 {
     io.used = mark
   }
   return r
+}
+
+// Pipe holds the read and write ends of a unidirectional pipe opened by
+// PipeOpen. Like File, its fields are opaque outside ovid/io.
+type Pipe struct {
+  r *File
+  w *File
+}
+
+// ExecArgs holds the NUL-terminated argv vector built by NewArgs and AddArg
+// for Exec.
+type ExecArgs struct {
+  argv i64
+  len i64
+  cap i64
+}
+
+// PipeOpen creates a unidirectional pipe and returns (*Pipe, 0), or (nil, err).
+func PipeOpen(io *Cap) (*Pipe, i64) {
+  var mark i64 = io.used
+  var region i64 = io.heap
+  var fds i64 = Alloc(io, 8)
+  var r i64 = syscall(SYS_PIPE2, fds, 0, 0, 0, 0, 0)
+  if r < 0 && r > -4096 {
+    store64(fds, 0)
+    if io.heap == region {
+      io.used = mark
+    }
+    return 0 as *Pipe, Code(r)
+  }
+  var rfd i64 = load32(fds)
+  var wfd i64 = load32(fds + 4)
+  store64(fds, 0)
+  if io.heap == region {
+    io.used = mark
+  }
+  var rf *File = Alloc(io, sizeof(File)) as *File
+  rf.fd = rfd
+  var wf *File = Alloc(io, sizeof(File)) as *File
+  wf.fd = wfd
+  var p *Pipe = Alloc(io, sizeof(Pipe)) as *Pipe
+  p.r = rf
+  p.w = wf
+  return p, 0
+}
+
+// PipeReader returns the readable *File end of p.
+func PipeReader(p *Pipe) *File {
+  return p.r
+}
+
+// PipeWriter returns the writable *File end of p.
+func PipeWriter(p *Pipe) *File {
+  return p.w
+}
+
+// Dup2 duplicates src onto dst (retrying EINTR) and returns 0 or an errno.
+func Dup2(io *Cap, src *File, dst *File) i64 {
+  var r i64 = syscall(SYS_DUP2, src.fd, dst.fd, 0, 0, 0, 0)
+  while r == 0 - E_INTR {
+    r = syscall(SYS_DUP2, src.fd, dst.fd, 0, 0, 0, 0)
+  }
+  return Code(r)
+}
+
+// Fork creates a child process. It returns (0, 0) in the child, (pid, 0) in
+// the parent, or (0, err) on failure.
+func Fork(io *Cap) (i64, i64) {
+  var r i64 = syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
+  if r < 0 && r > -4096 {
+    return 0, Code(r)
+  }
+  return r, 0
+}
+
+// NewArgs allocates an empty argument list for Exec.
+func NewArgs(io *Cap) *ExecArgs {
+  var a *ExecArgs = Alloc(io, sizeof(ExecArgs)) as *ExecArgs
+  a.cap = 8
+  a.len = 0
+  a.argv = Alloc(io, 64)
+  return a
+}
+
+// AddArg appends a NUL-terminated copy of arg to a and returns 0.
+func AddArg(io *Cap, a *ExecArgs, arg bytes) i64 {
+  if a.len + 1 >= a.cap {
+    var nc i64 = a.cap * 2
+    var na i64 = Alloc(io, nc * 8)
+    var i i64 = 0
+    while i < a.len {
+      store64(na + i * 8, load64(a.argv + i * 8))
+      i = i + 1
+    }
+    a.argv = na
+    a.cap = nc
+  }
+  store64(a.argv + a.len * 8, CStr(io, arg))
+  a.len = a.len + 1
+  store64(a.argv + a.len * 8, 0)
+  return 0
+}
+
+// Exec replaces the current process image with the executable at path and
+// args a (using an empty environment). Only returns on failure (an errno).
+func Exec(io *Cap, path bytes, a *ExecArgs) i64 {
+  var pathC i64 = CStr(io, path)
+  var envp i64 = Alloc(io, 8)
+  var argv i64 = 0
+  if a == 0 as *ExecArgs || a.len == 0 {
+    argv = Alloc(io, 16)
+    store64(argv, pathC)
+  } else {
+    argv = a.argv
+  }
+  var r i64 = syscall(SYS_EXECVE, pathC, argv, envp, 0, 0, 0)
+  return Code(r)
+}
+
+// Wait blocks until child pid changes state, retrying EINTR, and returns
+// (status, 0) or (0, err).
+func Wait(io *Cap, pid i64) (i64, i64) {
+  var mark i64 = io.used
+  var region i64 = io.heap
+  var ws i64 = Alloc(io, 8)
+  var r i64 = syscall(SYS_WAIT4, pid, ws, 0, 0, 0, 0)
+  while r == 0 - E_INTR {
+    r = syscall(SYS_WAIT4, pid, ws, 0, 0, 0, 0)
+  }
+  var st i64 = load32(ws)
+  store64(ws, 0)
+  if io.heap == region {
+    io.used = mark
+  }
+  if r < 0 && r > -4096 {
+    return 0, Code(r)
+  }
+  return st, 0
+}
+
+// WaitNoHang polls child pid with WNOHANG, retrying EINTR. Returns (-1, 0) if
+// the child has not exited/stopped, (status, 0) if reaped, or (0, err).
+func WaitNoHang(io *Cap, pid i64) (i64, i64) {
+  var mark i64 = io.used
+  var region i64 = io.heap
+  var ws i64 = Alloc(io, 8)
+  var r i64 = syscall(SYS_WAIT4, pid, ws, WNOHANG, 0, 0, 0)
+  while r == 0 - E_INTR {
+    r = syscall(SYS_WAIT4, pid, ws, WNOHANG, 0, 0, 0)
+  }
+  var st i64 = load32(ws)
+  store64(ws, 0)
+  if io.heap == region {
+    io.used = mark
+  }
+  if r == 0 {
+    return -1, 0
+  }
+  if r < 0 && r > -4096 {
+    return 0, Code(r)
+  }
+  return st, 0
+}
+
+// WaitExited reports whether status represents normal termination via exit.
+func WaitExited(status i64) bool {
+  return (status & 127) == 0
+}
+
+// WaitExitCode returns the 8-bit exit code when WaitExited(status) is true.
+func WaitExitCode(status i64) i64 {
+  return (status >> 8) & 255
+}
+
+// WaitSignaled reports whether status represents termination by a signal.
+func WaitSignaled(status i64) bool {
+  var s i64 = status & 127
+  return s != 0 && s != 127
+}
+
+// WaitSignal returns the terminating signal number from status.
+func WaitSignal(status i64) i64 {
+  return status & 127
+}
+
+// Kill sends signal sig to process pid and returns 0 or an errno.
+func Kill(io *Cap, pid i64, sig i64) i64 {
+  return Code(syscall(SYS_KILL, pid, sig, 0, 0, 0, 0))
 }
