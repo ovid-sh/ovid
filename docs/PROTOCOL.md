@@ -265,8 +265,8 @@ those of the shipped `ovid/io`.
 {"ok":true,"output":PATH,"bytes":N,"syscalls":[1,9,60]}
 ```
 
-When `--verify-elide` is passed (with optional `--verify-timeout MS|D` and
-`--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
+When `--verify-elide` is passed (with optional `--verify-timeout MS|D`,
+`--jobs N`, `--no-cache` or `OVID_NO_CACHE=1`, and `--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
 overflow and bounds checks in functions whose bodies are proved without
 unproved `@ensures` axioms and whose `@requires` (if any) are proved at all
 reachable call sites, adding `"verify_elide":{"elided_funcs":[...],

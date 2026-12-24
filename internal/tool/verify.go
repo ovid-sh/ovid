@@ -17,12 +17,11 @@ type VerifyOpts struct {
 	IncludeStd bool
 	TimeoutMS  int
 	Z3Path     string
+	Jobs       int
+	NoCache    bool
 }
 
-type verifyTarget struct {
-	pkg *ir.Package
-	fn  *ir.Func
-}
+type verifyTarget = verify.FuncTarget
 
 // Verify runs deductive formal verification (VCGen + Z3) across the module
 // and writes per-function JSONL records followed by a summary line.
@@ -67,20 +66,25 @@ func Verify(dir string, opts VerifyOpts, w io.Writer) int {
 			if opts.Func != "" && fn.ID != opts.Func && pkg.Path+"."+fn.Name != opts.Func && fn.Name != opts.Func {
 				continue
 			}
-			targets = append(targets, verifyTarget{pkg: pkg, fn: fn})
+			targets = append(targets, verifyTarget{Pkg: pkg, Fn: fn})
 		}
 	}
 	if (opts.Pkg != "" || opts.Func != "") && len(targets) == 0 {
 		return fail(w, "not_found", fmt.Sprintf("no functions matched filter (pkg=%q func=%q)", opts.Pkg, opts.Func), "pass --std to include standard library packages, or run `ovid outline`")
 	}
 
-	vOpts := verify.Options{Z3Path: z3Path, TimeoutMS: opts.TimeoutMS}
+	vOpts := verify.Options{
+		Z3Path:    z3Path,
+		TimeoutMS: opts.TimeoutMS,
+		Jobs:      opts.Jobs,
+		NoCache:   opts.NoCache,
+	}
+	results, err := verify.VerifyFuncs(m, ms, targets, vOpts)
+	if err != nil {
+		return fail(w, "verify", err.Error(), "")
+	}
 	var proved, refuted, unknown, skipped int
-	for _, t := range targets {
-		res, err := verify.VerifyFunc(m, ms, t.pkg, t.fn, vOpts)
-		if err != nil {
-			return fail(w, "verify", err.Error(), "")
-		}
+	for _, res := range results {
 		emit(w, res)
 		switch res.Status {
 		case "proved":
@@ -176,7 +180,7 @@ func touchedFuncs(nm *module.Module, sps []*splice) []verifyTarget {
 			}
 			if add && !seen[fn] {
 				seen[fn] = true
-				targets = append(targets, verifyTarget{pkg: pkg, fn: fn})
+				targets = append(targets, verifyTarget{Pkg: pkg, Fn: fn})
 			}
 		}
 	}
@@ -194,12 +198,12 @@ func verifyEdit(w io.Writer, nm *module.Module, sps []*splice, o EditOpts) (map[
 	}
 	targets := touchedFuncs(nm, sps)
 	vOpts := verify.Options{Z3Path: z3Path, TimeoutMS: o.VerifyTimeoutMS}
+	results, err := verify.VerifyFuncs(nm, ms, targets, vOpts)
+	if err != nil {
+		return nil, fail(w, "verify", err.Error()+"; nothing was written", "")
+	}
 	var proved, refuted, unknown, skipped int
-	for _, t := range targets {
-		res, err := verify.VerifyFunc(nm, ms, t.pkg, t.fn, vOpts)
-		if err != nil {
-			return nil, fail(w, "verify", err.Error()+"; nothing was written", "")
-		}
+	for _, res := range results {
 		emit(w, res)
 		switch res.Status {
 		case "proved":

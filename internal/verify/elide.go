@@ -109,9 +109,10 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 	}
 
 	// Map module funcs (which ms keys on and vcgen verifies) and run verification
-	// on reachable ones in deterministic order.
+	// in parallel on reachable ones, preserving deterministic order.
 	keyToMod := map[string]modFuncPair{}
-	bodyProved := map[string]bool{}
+	var targets []FuncTarget
+	var targetKeys []string
 	for pi := range m.Prog.Packages {
 		pkg := &m.Prog.Packages[pi]
 		for fi := range pkg.Funcs {
@@ -121,21 +122,29 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 			if !live[key] {
 				continue
 			}
-			res, err := VerifyFunc(m, ms, pkg, fn, opts)
-			if err != nil {
-				return nil, err
-			}
-			switch res.Status {
-			case "proved":
-				plan.Proved++
-				bodyProved[key] = true
-			case "refuted":
-				plan.Refuted++
-			case "unknown":
-				plan.Unknown++
-			case "skipped":
-				plan.Skipped++
-			}
+			targets = append(targets, FuncTarget{Pkg: pkg, Fn: fn})
+			targetKeys = append(targetKeys, key)
+		}
+	}
+
+	results, err := VerifyFuncs(m, ms, targets, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	bodyProved := map[string]bool{}
+	for i, res := range results {
+		key := targetKeys[i]
+		switch res.Status {
+		case "proved":
+			plan.Proved++
+			bodyProved[key] = true
+		case "refuted":
+			plan.Refuted++
+		case "unknown":
+			plan.Unknown++
+		case "skipped":
+			plan.Skipped++
 		}
 	}
 

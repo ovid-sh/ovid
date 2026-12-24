@@ -125,6 +125,14 @@ func parseTimeoutMS(cmd, flagName, v string) int {
 	return 0
 }
 
+func parseJobs(cmd, flagName, v string) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		usageErr(cmd, flagName+" takes a positive integer, got "+strconv.Quote(v))
+	}
+	return n
+}
+
 func main() {
 	// With OVID_CONFINE set this process is a launcher for a confined
 	// program, and tool's init has already replaced it; see tool.ConfineMain.
@@ -175,14 +183,18 @@ func main() {
 		a := parse(cmd, argv, []string{"C"}, []string{"facts"})
 		os.Exit(tool.Check(dirArg(a, 0), a.bools["facts"], w))
 	case "build":
-		a := parse(cmd, argv, []string{"C", "o", "verify-timeout", "z3"}, []string{"verify-elide"})
+		a := parse(cmd, argv, []string{"C", "o", "verify-timeout", "z3", "jobs"}, []string{"verify-elide", "no-cache"})
 		o := tool.BuildOpts{
 			Out:         a.vals["o"],
 			VerifyElide: a.bools["verify-elide"],
+			NoCache:     a.bools["no-cache"],
 			Z3Path:      a.vals["z3"],
 		}
 		if v, ok := a.vals["verify-timeout"]; ok {
 			o.VerifyTimeout = parseTimeoutMS(cmd, "--verify-timeout", v)
+		}
+		if v, ok := a.vals["jobs"]; ok {
+			o.Jobs = parseJobs(cmd, "--jobs", v)
 		}
 		os.Exit(tool.BuildWith(dirArg(a, 0), o, w))
 	case "run":
@@ -207,15 +219,19 @@ func main() {
 		a := parse(cmd, argv, []string{"C", "run"}, []string{"list", "no-confine"})
 		os.Exit(tool.TestWith(dirArg(a, 0), tool.TestOpts{Filter: a.vals["run"], List: a.bools["list"], NoConfine: a.bools["no-confine"]}, w))
 	case "verify":
-		a := parse(cmd, argv, []string{"C", "pkg", "func", "timeout", "z3"}, []string{"std"})
+		a := parse(cmd, argv, []string{"C", "pkg", "func", "timeout", "z3", "jobs"}, []string{"std", "no-cache"})
 		o := tool.VerifyOpts{
 			Pkg:        a.vals["pkg"],
 			Func:       a.vals["func"],
 			IncludeStd: a.bools["std"],
+			NoCache:    a.bools["no-cache"],
 			Z3Path:     a.vals["z3"],
 		}
 		if v, ok := a.vals["timeout"]; ok {
 			o.TimeoutMS = parseTimeoutMS(cmd, "--timeout", v)
+		}
+		if v, ok := a.vals["jobs"]; ok {
+			o.Jobs = parseJobs(cmd, "--jobs", v)
 		}
 		os.Exit(tool.Verify(dirArg(a, 0), o, w))
 	case "dump":

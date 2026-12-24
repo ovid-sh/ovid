@@ -291,7 +291,7 @@ ovid check [--facts]
   One {"fact":"error"} line per problem: code, message, id, file, line, col,
   end_line, end_col, source, and when known expected, got, hint. Summary
   last: {"fact":"summary","ok",errors,packages,funcs,revision,ms}.
-ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--z3 path]
+ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
                              default out: <module>/bin/<module name>;
                              _test.ov files are left out (so for run)
   {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
@@ -343,7 +343,7 @@ ovid test [--run substr] [--list] [--no-confine]
   A test that ends the program (ovid/io.Exit) instead of returning reads
   "error":"exited" and is not ok, whatever its code.
   --list prints the tests without running them.
-ovid verify [--pkg P] [--func F] [--timeout MS|D] [--z3 path] [--std]
+ovid verify [--pkg P] [--func F] [--timeout MS|D] [--jobs N] [--no-cache] [--z3 path] [--std]
   Proves signed i64 overflow absence, div-by-zero absence, null-deref
   absence on *Struct fields, bounds safety, bitwise/unsigned ops, and
   @requires/@ensures/@invariant/@assert contracts with Z3. One

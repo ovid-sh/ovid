@@ -189,6 +189,8 @@ type BuildOpts struct {
 	VerifyElide   bool
 	VerifyTimeout int // per-VC Z3 timeout in ms (0 = default 2000ms)
 	Z3Path        string
+	Jobs          int  // parallel Z3 workers for --verify-elide
+	NoCache       bool // disable Z3 verification cache
 }
 
 func Build(dir, out string, w io.Writer) int {
@@ -228,6 +230,8 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 		plan, err := verify.ComputeElisions(m, ms, prog, prog.Entry+".main", verify.Options{
 			Z3Path:    z3Path,
 			TimeoutMS: opts.VerifyTimeout,
+			Jobs:      opts.Jobs,
+			NoCache:   opts.NoCache,
 		})
 		if err != nil {
 			return fail(w, "verify", err.Error(), "")

@@ -8,18 +8,30 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ovid/internal/ir"
 	"ovid/internal/module"
 )
 
-// Options configures Z3 execution.
+// Options configures Z3 execution, concurrency, and verification caching.
 type Options struct {
 	Z3Path    string
-	TimeoutMS int // per-VC Z3 timeout; defaults to 2000ms
+	TimeoutMS int    // per-VC Z3 timeout; defaults to 2000ms
+	Jobs      int    // parallel Z3 workers; <= 0 defaults to min(runtime.NumCPU(), 8)
+	NoCache   bool   // disable on-disk content-addressed verification cache
+	CacheDir  string // override cache directory (empty = user cache dir)
+}
+
+// FuncTarget pairs a package with one of its functions to verify.
+type FuncTarget struct {
+	Pkg *ir.Package
+	Fn  *ir.Func
 }
 
 // CheckFailure describes a single refuted or unknown verification condition.
@@ -68,89 +80,227 @@ func FindZ3(explicit string) (string, error) {
 
 // VerifyModule verifies all non-std functions in m (unless includeStd is true).
 func VerifyModule(m *module.Module, opts Options, includeStd bool) ([]FuncResult, error) {
-	z3Path, err := FindZ3(opts.Z3Path)
-	if err != nil {
-		return nil, err
-	}
-	opts.Z3Path = z3Path
-	if opts.TimeoutMS <= 0 {
-		opts.TimeoutMS = 2000
-	}
 	ms, err := ExtractModuleSpecs(m)
 	if err != nil {
 		return nil, err
 	}
-	var results []FuncResult
+	var targets []FuncTarget
 	for pi := range m.Prog.Packages {
 		pkg := &m.Prog.Packages[pi]
 		if !includeStd && m.Std[pkg.Path] {
 			continue
 		}
 		for fi := range pkg.Funcs {
-			fn := &pkg.Funcs[fi]
-			res, err := VerifyFunc(m, ms, pkg, fn, opts)
-			if err != nil {
-				return nil, err
-			}
-			results = append(results, res)
+			targets = append(targets, FuncTarget{Pkg: pkg, Fn: &pkg.Funcs[fi]})
 		}
 	}
-	return results, nil
+	return VerifyFuncs(m, ms, targets, opts)
 }
 
 // VerifyFunc runs VCGen and Z3 on a single function.
 func VerifyFunc(m *module.Module, ms *ModuleSpecs, pkg *ir.Package, fn *ir.Func, opts Options) (FuncResult, error) {
-	t0 := time.Now()
-	plan := buildFuncPlan(m, ms, pkg, fn)
-	if plan.skipReason != "" {
-		return FuncResult{
-			Fact:       "verify",
-			Func:       fn.ID,
-			Status:     "skipped",
-			SkipReason: plan.skipReason,
-			MS:         time.Since(t0).Milliseconds(),
-		}, nil
-	}
-	if len(plan.vcs) == 0 {
-		return FuncResult{
-			Fact:   "verify",
-			Func:   fn.ID,
-			Status: "proved",
-			Checks: 0,
-			MS:     time.Since(t0).Milliseconds(),
-		}, nil
-	}
-	z3Path, err := FindZ3(opts.Z3Path)
+	res, err := VerifyFuncs(m, ms, []FuncTarget{{Pkg: pkg, Fn: fn}}, opts)
 	if err != nil {
 		return FuncResult{}, err
+	}
+	return res[0], nil
+}
+
+type verifyJob struct {
+	idx      int
+	fnID     string
+	plan     *funcPlan
+	cacheKey string
+}
+
+// VerifyFuncs verifies all targets (using serial VCGen, optional on-disk cache,
+// and a bounded pool of persistent Z3 workers), preserving targets order.
+func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts Options) ([]FuncResult, error) {
+	if len(targets) == 0 {
+		return nil, nil
 	}
 	timeoutMS := opts.TimeoutMS
 	if timeoutMS <= 0 {
 		timeoutMS = 2000
 	}
-	failures, err := checkVCsWithZ3(z3Path, timeoutMS, plan)
-	if err != nil {
-		return FuncResult{}, err
-	}
-	status := "proved"
-	for _, f := range failures {
-		if f.Status == "refuted" {
-			status = "refuted"
-			break
+
+	results := make([]FuncResult, len(targets))
+	var needZ3 []verifyJob
+	for i, t := range targets {
+		t0 := time.Now()
+		plan := buildFuncPlan(m, ms, t.Pkg, t.Fn)
+		if plan.skipReason != "" {
+			results[i] = FuncResult{
+				Fact:       "verify",
+				Func:       t.Fn.ID,
+				Status:     "skipped",
+				SkipReason: plan.skipReason,
+				MS:         time.Since(t0).Milliseconds(),
+			}
+			continue
 		}
-		status = "unknown"
+		if len(plan.vcs) == 0 {
+			results[i] = FuncResult{
+				Fact:   "verify",
+				Func:   t.Fn.ID,
+				Status: "proved",
+				Checks: 0,
+				MS:     time.Since(t0).Milliseconds(),
+			}
+			continue
+		}
+		needZ3 = append(needZ3, verifyJob{
+			idx:  i,
+			fnID: t.Fn.ID,
+			plan: plan,
+		})
 	}
-	return FuncResult{
-		Fact:     "verify",
-		Func:     fn.ID,
-		Status:   status,
-		Checks:   len(plan.vcs),
-		Failures: failures,
-		MS:       time.Since(t0).Milliseconds(),
-	}, nil
+
+	if len(needZ3) == 0 {
+		return results, nil
+	}
+
+	z3Path, err := FindZ3(opts.Z3Path)
+	if err != nil {
+		return nil, err
+	}
+
+	cacheDir, cacheEnabled := resolveCacheDir(opts)
+	var z3ID string
+	if cacheEnabled {
+		z3ID, cacheEnabled = z3Identity(z3Path)
+	}
+
+	var queue []verifyJob
+	for _, job := range needZ3 {
+		if cacheEnabled {
+			job.cacheKey = planCacheKey(z3ID, timeoutMS, job.plan)
+			if cr, hit := loadCacheEntry(cacheDir, job.cacheKey); hit {
+				results[job.idx] = FuncResult{
+					Fact:     "verify",
+					Func:     job.fnID,
+					Status:   cr.Status,
+					Checks:   cr.Checks,
+					Failures: cr.Failures,
+					MS:       0,
+				}
+				continue
+			}
+		}
+		queue = append(queue, job)
+	}
+
+	if len(queue) == 0 {
+		return results, nil
+	}
+
+	nWorkers := opts.Jobs
+	if nWorkers <= 0 {
+		nWorkers = runtime.NumCPU()
+		if nWorkers > 8 {
+			nWorkers = 8
+		}
+	}
+	if nWorkers < 1 {
+		nWorkers = 1
+	}
+	if nWorkers > len(queue) {
+		nWorkers = len(queue)
+	}
+
+	ch := make(chan verifyJob, len(queue))
+	for _, job := range queue {
+		ch <- job
+	}
+	close(ch)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		failed   atomic.Bool
+	)
+	setErr := func(e error) {
+		if e == nil {
+			return
+		}
+		failed.Store(true)
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+
+	for wi := 0; wi < nWorkers; wi++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			zw, err := startZ3Worker(z3Path, timeoutMS)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			var workerErr error
+			defer func() {
+				if cerr := zw.close(workerErr != nil); cerr != nil && workerErr == nil {
+					setErr(cerr)
+				}
+			}()
+			first := true
+			for job := range ch {
+				if failed.Load() {
+					return
+				}
+				jt0 := time.Now()
+				failures, err := zw.runPlan(timeoutMS, job.plan, !first)
+				first = false
+				if err != nil {
+					workerErr = err
+					setErr(err)
+					return
+				}
+				status := "proved"
+				for _, f := range failures {
+					if f.Status == "refuted" {
+						status = "refuted"
+						break
+					}
+					status = "unknown"
+				}
+				results[job.idx] = FuncResult{
+					Fact:     "verify",
+					Func:     job.fnID,
+					Status:   status,
+					Checks:   len(job.plan.vcs),
+					Failures: failures,
+					MS:       time.Since(jt0).Milliseconds(),
+				}
+				if cacheEnabled && job.cacheKey != "" {
+					saveCacheEntry(cacheDir, job.cacheKey, cachedResult{
+						Status:   status,
+						Checks:   len(job.plan.vcs),
+						Failures: failures,
+					})
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
 }
 
-func checkVCsWithZ3(z3Path string, timeoutMS int, plan *funcPlan) ([]CheckFailure, error) {
+type z3Worker struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	r      *bufio.Reader
+	stderr bytes.Buffer
+}
+
+func startZ3Worker(z3Path string, timeoutMS int) (*z3Worker, error) {
 	cmd := exec.Command(z3Path, "-in", fmt.Sprintf("-t:%d", timeoutMS))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -160,15 +310,47 @@ func checkVCsWithZ3(z3Path string, timeoutMS int, plan *funcPlan) ([]CheckFailur
 	if err != nil {
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	zw := &z3Worker{
+		cmd:   cmd,
+		stdin: stdin,
+		r:     bufio.NewReader(stdout),
+	}
+	cmd.Stderr = &zw.stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	return zw, nil
+}
 
-	r := bufio.NewReader(stdout)
-	if _, err := io.WriteString(stdin, plan.prelude); err != nil {
-		_ = cmd.Process.Kill()
+func (zw *z3Worker) kill() {
+	if zw.cmd.Process != nil {
+		_ = zw.cmd.Process.Kill()
+	}
+}
+
+func (zw *z3Worker) close(forceKill bool) error {
+	if forceKill {
+		zw.kill()
+		_ = zw.stdin.Close()
+		_ = zw.cmd.Wait()
+		return nil
+	}
+	_ = zw.stdin.Close()
+	if err := zw.cmd.Wait(); err != nil {
+		return fmt.Errorf("z3 exited with %w: %s", err, zw.stderr.String())
+	}
+	return nil
+}
+
+func (zw *z3Worker) runPlan(timeoutMS int, plan *funcPlan, needReset bool) ([]CheckFailure, error) {
+	var hdr strings.Builder
+	if needReset {
+		hdr.WriteString("(reset)\n")
+	}
+	fmt.Fprintf(&hdr, "(set-option :timeout %d)\n", timeoutMS)
+	hdr.WriteString(plan.prelude)
+	if _, err := io.WriteString(zw.stdin, hdr.String()); err != nil {
+		zw.kill()
 		return nil, err
 	}
 
@@ -184,18 +366,18 @@ func checkVCsWithZ3(z3Path string, timeoutMS int, plan *funcPlan) ([]CheckFailur
 		q.WriteString("(assert (not ")
 		q.WriteString(item.cond)
 		q.WriteString("))\n(check-sat)\n")
-		if _, err := io.WriteString(stdin, q.String()); err != nil {
-			_ = cmd.Process.Kill()
-			return nil, fmt.Errorf("z3 write: %w (%s)", err, stderr.String())
+		if _, err := io.WriteString(zw.stdin, q.String()); err != nil {
+			zw.kill()
+			return nil, fmt.Errorf("z3 write: %w (%s)", err, zw.stderr.String())
 		}
-		line, err := readNonEmptyLine(r)
+		line, err := readNonEmptyLine(zw.r)
 		if err != nil {
-			_ = cmd.Process.Kill()
-			return nil, fmt.Errorf("z3 read: %w (%s)", err, stderr.String())
+			zw.kill()
+			return nil, fmt.Errorf("z3 read: %w (%s)", err, zw.stderr.String())
 		}
 		ans := strings.TrimSpace(line)
 		if strings.HasPrefix(ans, "(error") {
-			_ = cmd.Process.Kill()
+			zw.kill()
 			return nil, fmt.Errorf("z3 error on vc %s: %s", item.detail, ans)
 		}
 		switch ans {
@@ -210,13 +392,13 @@ func checkVCsWithZ3(z3Path string, timeoutMS int, plan *funcPlan) ([]CheckFailur
 					names = append(names, w.smt)
 					labels[i] = w.label
 				}
-				if _, err := fmt.Fprintf(stdin, "(get-value (%s))\n", strings.Join(names, " ")); err != nil {
-					_ = cmd.Process.Kill()
+				if _, err := fmt.Fprintf(zw.stdin, "(get-value (%s))\n", strings.Join(names, " ")); err != nil {
+					zw.kill()
 					return nil, err
 				}
-				sexp, err := readSexp(r)
+				sexp, err := readSexp(zw.r)
 				if err != nil {
-					_ = cmd.Process.Kill()
+					zw.kill()
 					return nil, err
 				}
 				ce = parseGetValue(sexp, item.watch)
@@ -242,14 +424,10 @@ func checkVCsWithZ3(z3Path string, timeoutMS int, plan *funcPlan) ([]CheckFailur
 				Status: "unknown",
 			})
 		}
-		if _, err := io.WriteString(stdin, "(pop 1)\n"); err != nil {
-			_ = cmd.Process.Kill()
+		if _, err := io.WriteString(zw.stdin, "(pop 1)\n"); err != nil {
+			zw.kill()
 			return nil, err
 		}
-	}
-	_ = stdin.Close()
-	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("z3 exited with %w: %s", err, stderr.String())
 	}
 	return failures, nil
 }
