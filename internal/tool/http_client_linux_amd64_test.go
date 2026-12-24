@@ -243,7 +243,7 @@ func TestHTTPClientEndToEnd(t *testing.T) {
 
 	t.Run("bad_urls", func(t *testing.T) {
 		for _, u := range []string{
-			"https://127.0.0.1/",
+			"ftp://127.0.0.1/",
 			"http://127.0.0.1/a\r\nb",
 			"http://999.0.0.1/",
 			"http://user@127.0.0.1/",

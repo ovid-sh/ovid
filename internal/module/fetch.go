@@ -2,6 +2,8 @@ package module
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -65,8 +67,8 @@ func parseFetchLine(fields []string) (FetchSpec, error) {
 	if !validPkgPath(pkg) {
 		return FetchSpec{}, fmt.Errorf("ovid.mod: fetch: invalid package path %q", pkg)
 	}
-	if !strings.HasPrefix(url, "http://") {
-		return FetchSpec{}, fmt.Errorf("ovid.mod: fetch %s: url %q must start with http://", pkg, url)
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		return FetchSpec{}, fmt.Errorf("ovid.mod: fetch %s: url %q must start with http:// or https://", pkg, url)
 	}
 	var sum string
 	if len(fields) == 4 {
@@ -124,8 +126,26 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 	if offline {
 		return nil, "", false, fmt.Errorf("fetch %s: not found in offline cache", spec.Pkg)
 	}
+	var transport http.RoundTripper
+	if caFile := os.Getenv("OVID_CA_FILE"); caFile != "" {
+		pemData, rerr := os.ReadFile(caFile)
+		if rerr != nil {
+			return nil, "", false, fmt.Errorf("fetch %s: read OVID_CA_FILE %s: %w", spec.Pkg, caFile, rerr)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, "", false, fmt.Errorf("fetch %s: no certificates in OVID_CA_FILE %s", spec.Pkg, caFile)
+		}
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+	}
 	client := &http.Client{
-		Timeout: fetchTimeout,
+		Timeout:   fetchTimeout,
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

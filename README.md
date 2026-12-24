@@ -36,7 +36,7 @@ itself, a host that reads requests from stdin one after another
 (Content-Length framed), writes each response to stdout, and resets the heap
 between them.
 
-The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), `ovid/http` (an HTTP handler's request and response, stdio/TCP hosts, and an HTTP/1.1 client), and `ovid/crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305) ship with
+The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), `ovid/crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305, X25519, ECDSA P-256, RSA verify, X.509 PEM/DER chain verification), `ovid/tls` (RFC 8446 TLS 1.3 client), and `ovid/http` (an HTTP handler's request and response, stdio/TCP hosts, and an HTTP/1.1 + HTTPS client) ship with
 the toolchain (`std/`, embedded in the binary). A module cannot replace them:
 a package of its own with one of those paths is an error (`reserved_path`),
 and `ovid.mod` has no way to name another standard library. Only the shipped
@@ -126,11 +126,11 @@ packages are a DAG.
 ## Self-hosting
 
 `prog/` is the compiler again, written in Ovid (about 11,000 lines across eight
-packages, including SHA-256, an x86-64 assembler, an ELF writer, and the `bytes` lowering). It reads `ovid.mod` and `.ov` files itself and offers only
-`check`, `build`, `dump`, and `refs`; give it the standard library with
+packages, including SHA-256, an x86-64 assembler, an ELF writer, and the `bytes` lowering). It reads `ovid.mod` and `.ov` files itself and offers
+`check`, `build`, `dump`, `refs`, `test`, and `rename`; give it the standard library with
 `--std <dir>`, since only the Go binary embeds it. Its `refs` prints what
 the Go toolchain's does, from the uses its checker records; the other
-agent commands (`show`, `grep`, `edit`, `rename`, `move`, `test`) exist
+agent commands (`show`, `grep`, `edit`, `move`, `verify`, `fetch`) exist
 only in the Go toolchain.
 
 ```sh
@@ -141,7 +141,7 @@ cmp /tmp/s1 /tmp/s2                        # byte-identical
 
 The two compilers emit byte-identical binaries for the same source, and
 `go test ./internal/tool -run TestSelfHost` checks it. The self-hosted
-compiler is about 234 KB (adding `ovid.mod` `fetch` with `ovid/http` and UDP DNS added 33 KB on top of the 201 KB baseline), and `TestSelfHostSize` fails if it outgrows its
+compiler is about 314 KB (embedding pure-Ovid TLS 1.3, X25519, ECDSA P-256, RSA, and X.509 for `https://` `ovid.mod` `fetch` on top of the 234 KB HTTP/DNS baseline), and `TestSelfHostSize` fails if it outgrows its
 budget. On starship (Ryzen 7 8745HS, 2026-10-04) it built `prog/` in 9 ms,
 against 27 ms for the Go one, and a generated program of 100,000 funcs
 (300,000 lines) in 0.57 s against 2.25 s. One command measures all of it:
@@ -213,5 +213,4 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-No TLS/HTTPS (`examples/pkgserver` serves `http://` packages and `ovid.mod`
-`fetch` resolves them). See `COMMITMENTS.md`.
+`ovid/tls` and `ovid/http` implement a pure-Ovid RFC 8446 TLS 1.3 client (`TLS_CHACHA20_POLY1305_SHA256`, `X25519`, ECDSA P-256 and RSA-PSS-SHA256 certificates, system roots and `OVID_CA_FILE`), and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS server termination (`ListenTLS`), session resumption/0-RTT, and HTTP/2 remain future work. See `COMMITMENTS.md`.

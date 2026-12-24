@@ -2,7 +2,7 @@ package ovid/parse
 
 import ovid/io
 import ovid/mem
-import ovid/sha
+import ovid/crypto
 
 // Mod is a loaded module: ovid.mod and its packages (sorted by path, shipped
 // ones from the std dir included). json is set by Emit; ftab/fmask are the
@@ -660,10 +660,8 @@ func Revision(m *Mod) i64 {
     RevAdd(m, b, best.rel, best.src)
     last = best
   }
-  var raw i64 = ovid/io.Alloc(m.io, 32)
-  ovid/sha.Sum(m.io, bytes(b.data, b.len), raw)
-  m.rev = ovid/io.Alloc(m.io, 64)
-  ovid/sha.Hex(m.rev, raw)
+  var hx bytes = ovid/crypto.SHA256Hex(m.io, bytes(b.data, b.len))
+  m.rev = ptr(hx)
   return m.rev
 }
 

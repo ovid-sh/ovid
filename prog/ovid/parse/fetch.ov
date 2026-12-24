@@ -2,7 +2,7 @@ package ovid/parse
 
 import ovid/io
 import ovid/mem
-import ovid/sha
+import ovid/crypto
 import ovid/http
 
 // Fetch holds one `fetch <pkg> <url> [sha256:<hex>]` entry from ovid.mod.
@@ -83,10 +83,12 @@ func AddFetch(m *Mod, fe *Fetch) i64 {
     LoadErr(m, "mod", 0 as *File, 0, b)
     return 1
   }
-  if len(url) < 7 || !ovid/mem.Eq(bytes(ptr(url), 7), "http://") {
+  var isHTTP bool = len(url) >= 7 && ovid/mem.Eq(bytes(ptr(url), 7), "http://")
+  var isHTTPS bool = len(url) >= 8 && ovid/mem.Eq(bytes(ptr(url), 8), "https://")
+  if !isHTTP && !isHTTPS {
     var b *ovid/mem.Buf = Msg(m.io, "ovid.mod: fetch ")
     ovid/mem.WBytes(m.io, b, pkg)
-    ovid/mem.WBytes(m.io, b, ": url must start with http://")
+    ovid/mem.WBytes(m.io, b, ": url must start with http:// or https://")
     LoadErr(m, "mod", 0 as *File, 0, b)
     return 1
   }
@@ -115,11 +117,7 @@ func AddFetch(m *Mod, fe *Fetch) i64 {
 
 // ShaHex returns the 64-char lowercase hex SHA-256 of data.
 func ShaHex(io *ovid/io.Cap, data bytes) bytes {
-  var raw i64 = ovid/io.Alloc(io, 32)
-  ovid/sha.Sum(io, data, raw)
-  var hex i64 = ovid/io.Alloc(io, 64)
-  ovid/sha.Hex(hex, raw)
-  return bytes(hex, 64)
+  return ovid/crypto.SHA256Hex(io, data)
 }
 
 func join2(io *ovid/io.Cap, a bytes, b bytes) bytes {
