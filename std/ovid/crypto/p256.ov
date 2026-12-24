@@ -1,0 +1,446 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// P256Pub holds a validated NIST P-256 uncompressed public key.
+type P256Pub struct {
+  raw bytes
+  xm i64
+  ym i64
+}
+
+// P256Sig holds a raw (r, s) ECDSA P-256 signature.
+type P256Sig struct {
+  r bytes
+  s bytes
+}
+
+type p256Pt struct {
+  x i64
+  y i64
+  z i64
+  inf bool
+}
+
+func p256PrimeHex() bytes {
+  return "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+}
+
+func p256PrimeMinus2Hex() bytes {
+  return "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
+}
+
+func p256OrderHex() bytes {
+  return "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+}
+
+func p256OrderMinus2Hex() bytes {
+  return "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"
+}
+
+func p256BHex() bytes {
+  return "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+}
+
+func p256GxHex() bytes {
+  return "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+}
+
+func p256GyHex() bytes {
+  return "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+}
+
+func p256HexBytes(io *ovid/io.Cap, hex bytes) bytes {
+  var n i64 = len(hex) / 2
+  var out bytes = ovid/io.AllocBytes(io, n)
+  var i i64 = 0
+  while i < n {
+    var hi i64 = bnHexVal(hex[i * 2])
+    var lo i64 = bnHexVal(hex[(i * 2) + 1])
+    store8(ptr(out) + i, (hi << 4) | lo)
+    i = i + 1
+  }
+  return out
+}
+
+func p256ModAdd(ctx *MontCtx, dst i64, a i64, b i64) i64 {
+  return bnAddMod(dst, a, b, ctx.n, 4)
+}
+
+func p256ModSub(ctx *MontCtx, dst i64, a i64, b i64) i64 {
+  return bnSubMod(dst, a, b, ctx.n, 4)
+}
+
+func p256PtNew(io *ovid/io.Cap, inf bool) *p256Pt {
+  var p *p256Pt = ovid/io.Alloc(io, sizeof(p256Pt)) as *p256Pt
+  p.x = bnLimbsAlloc(io, 4)
+  p.y = bnLimbsAlloc(io, 4)
+  p.z = bnLimbsAlloc(io, 4)
+  p.inf = inf
+  return p
+}
+
+func p256PtCopy(io *ovid/io.Cap, src *p256Pt) *p256Pt {
+  var d *p256Pt = p256PtNew(io, src.inf)
+  bnCopy(d.x, src.x, 4)
+  bnCopy(d.y, src.y, 4)
+  bnCopy(d.z, src.z, 4)
+  return d
+}
+
+// p256Double computes 2*p in Jacobian coordinates for a = -3 (dbl-2001-b).
+func p256Double(io *ovid/io.Cap, pCtx *MontCtx, p *p256Pt) *p256Pt {
+  if p.inf || bnIsZero(p.y, 4) {
+    return p256PtNew(io, true)
+  }
+  var delta i64 = bnLimbsAlloc(io, 4)
+  var gamma i64 = bnLimbsAlloc(io, 4)
+  var beta i64 = bnLimbsAlloc(io, 4)
+  var alpha i64 = bnLimbsAlloc(io, 4)
+  var t1 i64 = bnLimbsAlloc(io, 4)
+  var t2 i64 = bnLimbsAlloc(io, 4)
+
+  montMul(pCtx, delta, p.z, p.z)
+  montMul(pCtx, gamma, p.y, p.y)
+  montMul(pCtx, beta, p.x, gamma)
+
+  // alpha = 3 * (X - delta) * (X + delta)
+  p256ModSub(pCtx, t1, p.x, delta)
+  p256ModAdd(pCtx, t2, p.x, delta)
+  montMul(pCtx, alpha, t1, t2)
+  p256ModAdd(pCtx, t1, alpha, alpha)
+  p256ModAdd(pCtx, alpha, t1, alpha)
+
+  var res *p256Pt = p256PtNew(io, false)
+  // X3 = alpha^2 - 8*beta
+  montMul(pCtx, res.x, alpha, alpha)
+  p256ModAdd(pCtx, t1, beta, beta)
+  p256ModAdd(pCtx, t1, t1, t1)
+  p256ModAdd(pCtx, t2, t1, t1)
+  p256ModSub(pCtx, res.x, res.x, t2)
+
+  // Z3 = (Y + Z)^2 - gamma - delta
+  p256ModAdd(pCtx, t1, p.y, p.z)
+  montMul(pCtx, res.z, t1, t1)
+  p256ModSub(pCtx, res.z, res.z, gamma)
+  p256ModSub(pCtx, res.z, res.z, delta)
+
+  // Y3 = alpha * (4*beta - X3) - 8*gamma^2
+  p256ModAdd(pCtx, t1, beta, beta)
+  p256ModAdd(pCtx, t1, t1, t1)
+  p256ModSub(pCtx, t1, t1, res.x)
+  montMul(pCtx, res.y, alpha, t1)
+
+  montMul(pCtx, t2, gamma, gamma)
+  p256ModAdd(pCtx, t2, t2, t2)
+  p256ModAdd(pCtx, t2, t2, t2)
+  p256ModAdd(pCtx, t2, t2, t2)
+  p256ModSub(pCtx, res.y, res.y, t2)
+  return res
+}
+
+// p256Add computes p + q in Jacobian coordinates (add-2007-bl).
+func p256Add(io *ovid/io.Cap, pCtx *MontCtx, p *p256Pt, q *p256Pt) *p256Pt {
+  if p.inf {
+    return p256PtCopy(io, q)
+  }
+  if q.inf {
+    return p256PtCopy(io, p)
+  }
+  var z1z1 i64 = bnLimbsAlloc(io, 4)
+  var z2z2 i64 = bnLimbsAlloc(io, 4)
+  var u1 i64 = bnLimbsAlloc(io, 4)
+  var u2 i64 = bnLimbsAlloc(io, 4)
+  var s1 i64 = bnLimbsAlloc(io, 4)
+  var s2 i64 = bnLimbsAlloc(io, 4)
+  var t1 i64 = bnLimbsAlloc(io, 4)
+
+  montMul(pCtx, z1z1, p.z, p.z)
+  montMul(pCtx, z2z2, q.z, q.z)
+  montMul(pCtx, u1, p.x, z2z2)
+  montMul(pCtx, u2, q.x, z1z1)
+
+  montMul(pCtx, t1, q.z, z2z2)
+  montMul(pCtx, s1, p.y, t1)
+  montMul(pCtx, t1, p.z, z1z1)
+  montMul(pCtx, s2, q.y, t1)
+
+  if bnCmp(u1, u2, 4) == 0 {
+    if bnCmp(s1, s2, 4) == 0 {
+      return p256Double(io, pCtx, p)
+    }
+    return p256PtNew(io, true)
+  }
+
+  var h i64 = bnLimbsAlloc(io, 4)
+  var ii i64 = bnLimbsAlloc(io, 4)
+  var jj i64 = bnLimbsAlloc(io, 4)
+  var r i64 = bnLimbsAlloc(io, 4)
+  var v i64 = bnLimbsAlloc(io, 4)
+
+  p256ModSub(pCtx, h, u2, u1)
+  p256ModAdd(pCtx, t1, h, h)
+  montMul(pCtx, ii, t1, t1)
+  montMul(pCtx, jj, h, ii)
+  p256ModSub(pCtx, t1, s2, s1)
+  p256ModAdd(pCtx, r, t1, t1)
+  montMul(pCtx, v, u1, ii)
+
+  var res *p256Pt = p256PtNew(io, false)
+  // X3 = r^2 - J - 2*V
+  montMul(pCtx, res.x, r, r)
+  p256ModSub(pCtx, res.x, res.x, jj)
+  p256ModAdd(pCtx, t1, v, v)
+  p256ModSub(pCtx, res.x, res.x, t1)
+
+  // Y3 = r*(V - X3) - 2*S1*J
+  p256ModSub(pCtx, t1, v, res.x)
+  montMul(pCtx, res.y, r, t1)
+  montMul(pCtx, t1, s1, jj)
+  p256ModAdd(pCtx, t1, t1, t1)
+  p256ModSub(pCtx, res.y, res.y, t1)
+
+  // Z3 = ((Z1 + Z2)^2 - Z1Z1 - Z2Z2) * H
+  p256ModAdd(pCtx, t1, p.z, q.z)
+  montMul(pCtx, res.z, t1, t1)
+  p256ModSub(pCtx, res.z, res.z, z1z1)
+  p256ModSub(pCtx, res.z, res.z, z2z2)
+  montMul(pCtx, res.z, res.z, h)
+  return res
+}
+
+func p256ScalarMul(io *ovid/io.Cap, pCtx *MontCtx, base *p256Pt, scalarBE bytes) *p256Pt {
+  var acc *p256Pt = p256PtNew(io, true)
+  var bi i64 = 0
+  var n i64 = len(scalarBE)
+  while bi < n {
+    var bv i64 = scalarBE[bi]
+    var sh i64 = 7
+    while sh >= 0 {
+      acc = p256Double(io, pCtx, acc)
+      if ((bv >> sh) & 1) != 0 {
+        acc = p256Add(io, pCtx, acc, base)
+      }
+      sh = sh - 1
+    }
+    bi = bi + 1
+  }
+  return acc
+}
+
+// ParseP256Pub validates an uncompressed 65-byte NIST P-256 public key (0x04 || x || y).
+func ParseP256Pub(io *ovid/io.Cap, raw bytes) (*P256Pub, i64) {
+  if len(raw) != 65 || raw[0] != 4 {
+    return 0 as *P256Pub, -1
+  }
+  var pLimbs i64 = bnFromHex(io, p256PrimeHex(), 4)
+  var pCtx *MontCtx, me i64 = montNew(io, pLimbs, 4)
+  if me != 0 {
+    return 0 as *P256Pub, -1
+  }
+  var x i64 = bnFromBE(io, raw[1:33], 4)
+  var y i64 = bnFromBE(io, raw[33:65], 4)
+  if bnCmp(x, pCtx.n, 4) >= 0 || bnCmp(y, pCtx.n, 4) >= 0 {
+    return 0 as *P256Pub, -1
+  }
+
+  var xm i64 = bnLimbsAlloc(io, 4)
+  var ym i64 = bnLimbsAlloc(io, 4)
+  montTo(pCtx, xm, x)
+  montTo(pCtx, ym, y)
+
+  // Verify y^2 == x^3 - 3x + b (mod p).
+  var y2 i64 = bnLimbsAlloc(io, 4)
+  var x2 i64 = bnLimbsAlloc(io, 4)
+  var x3 i64 = bnLimbsAlloc(io, 4)
+  var threeX i64 = bnLimbsAlloc(io, 4)
+  var bm i64 = bnLimbsAlloc(io, 4)
+  var rhs i64 = bnLimbsAlloc(io, 4)
+
+  montMul(pCtx, y2, ym, ym)
+  montMul(pCtx, x2, xm, xm)
+  montMul(pCtx, x3, x2, xm)
+  p256ModAdd(pCtx, threeX, xm, xm)
+  p256ModAdd(pCtx, threeX, threeX, xm)
+  p256ModSub(pCtx, rhs, x3, threeX)
+  montTo(pCtx, bm, bnFromHex(io, p256BHex(), 4))
+  p256ModAdd(pCtx, rhs, rhs, bm)
+
+  if bnCmp(y2, rhs, 4) != 0 {
+    return 0 as *P256Pub, -1
+  }
+
+  var cp bytes = ovid/io.AllocBytes(io, 65)
+  ovid/mem.Copy(cp, raw)
+  var pub *P256Pub = ovid/io.Alloc(io, sizeof(P256Pub)) as *P256Pub
+  pub.raw = cp
+  pub.xm = xm
+  pub.ym = ym
+  return pub, 0
+}
+
+// ParseP256Sig constructs a P256Sig from 32-byte big-endian r and s.
+func ParseP256Sig(io *ovid/io.Cap, r bytes, s bytes) (*P256Sig, i64) {
+  if len(r) != 32 || len(s) != 32 {
+    return 0 as *P256Sig, -1
+  }
+  var sig *P256Sig = ovid/io.Alloc(io, sizeof(P256Sig)) as *P256Sig
+  var rc bytes = ovid/io.AllocBytes(io, 32)
+  var sc bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(rc, r)
+  ovid/mem.Copy(sc, s)
+  sig.r = rc
+  sig.s = sc
+  return sig, 0
+}
+
+func p256ParseDERInt(io *ovid/io.Cap, der bytes, off i64) (bytes, i64) {
+  var n i64 = len(der)
+  if (off + 2) > n || der[off] != 2 {
+    return der[0:0], -1
+  }
+  var ilen i64 = der[off + 1]
+  // P-256 r, s fit in at most 33 bytes (32 + sign byte 0x00), so DER length is always short form.
+  if ilen <= 0 || (ilen & 128) != 0 || ((off + 2) + ilen) > n {
+    return der[0:0], -1
+  }
+  var s i64 = off + 2
+  // Reject negative integers.
+  if (der[s] & 128) != 0 {
+    return der[0:0], -1
+  }
+  // Reject non-minimal leading 0x00 padding.
+  if der[s] == 0 && ilen > 1 && (der[s + 1] & 128) == 0 {
+    return der[0:0], -1
+  }
+  if der[s] == 0 && ilen > 1 {
+    s = s + 1
+    ilen = ilen - 1
+  }
+  if ilen > 32 {
+    return der[0:0], -1
+  }
+  var out bytes = ovid/io.AllocBytes(io, 32)
+  var pad i64 = 32 - ilen
+  var i i64 = 0
+  while i < ilen {
+    store8(ptr(out) + pad + i, der[s + i])
+    i = i + 1
+  }
+  return out, (off + 2) + der[off + 1]
+}
+
+// ParseP256DER parses a strict ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } ECDSA signature.
+func ParseP256DER(io *ovid/io.Cap, der bytes) (*P256Sig, i64) {
+  var n i64 = len(der)
+  if n < 8 || der[0] != 0x30 {
+    return 0 as *P256Sig, -1
+  }
+  var seqLen i64 = der[1]
+  if (seqLen & 128) != 0 || (seqLen + 2) != n {
+    return 0 as *P256Sig, -1
+  }
+  var r bytes, nextOff i64 = p256ParseDERInt(io, der, 2)
+  if nextOff < 0 {
+    return 0 as *P256Sig, -1
+  }
+  var s bytes, endOff i64 = p256ParseDERInt(io, der, nextOff)
+  if endOff != n {
+    return 0 as *P256Sig, -1
+  }
+  return ParseP256Sig(io, r, s)
+}
+
+// P256VerifyDigest verifies ECDSA P-256 signature sig over a 32-byte SHA-256 digest under pub.
+func P256VerifyDigest(io *ovid/io.Cap, pub *P256Pub, digest32 bytes, sig *P256Sig) bool {
+  if pub == 0 as *P256Pub || sig == 0 as *P256Sig || len(digest32) != 32 || len(sig.r) != 32 || len(sig.s) != 32 {
+    return false
+  }
+  var nLimbs i64 = bnFromHex(io, p256OrderHex(), 4)
+  var nCtx *MontCtx, nme i64 = montNew(io, nLimbs, 4)
+  if nme != 0 {
+    return false
+  }
+  var r i64 = bnFromBE(io, sig.r, 4)
+  var s i64 = bnFromBE(io, sig.s, 4)
+  if bnIsZero(r, 4) || bnCmp(r, nCtx.n, 4) >= 0 {
+    return false
+  }
+  if bnIsZero(s, 4) || bnCmp(s, nCtx.n, 4) >= 0 {
+    return false
+  }
+
+  var pLimbs i64 = bnFromHex(io, p256PrimeHex(), 4)
+  var pCtx *MontCtx, pme i64 = montNew(io, pLimbs, 4)
+  if pme != 0 {
+    return false
+  }
+
+  // w = s^{-1} mod n
+  var sm i64 = bnLimbsAlloc(io, 4)
+  var wm i64 = bnLimbsAlloc(io, 4)
+  montTo(nCtx, sm, s)
+  montExp(io, nCtx, wm, sm, p256HexBytes(io, p256OrderMinus2Hex()))
+
+  // z = digest32 mod n
+  var z i64 = bnFromBE(io, digest32, 4)
+  if bnCmp(z, nCtx.n, 4) >= 0 {
+    bnSubRaw(z, z, nCtx.n, 4)
+  }
+  var zm i64 = bnLimbsAlloc(io, 4)
+  var rm i64 = bnLimbsAlloc(io, 4)
+  montTo(nCtx, zm, z)
+  montTo(nCtx, rm, r)
+
+  // u1 = z*w mod n, u2 = r*w mod n
+  var u1m i64 = bnLimbsAlloc(io, 4)
+  var u2m i64 = bnLimbsAlloc(io, 4)
+  var u1 i64 = bnLimbsAlloc(io, 4)
+  var u2 i64 = bnLimbsAlloc(io, 4)
+  montMul(nCtx, u1m, zm, wm)
+  montMul(nCtx, u2m, rm, wm)
+  montFrom(nCtx, u1, u1m)
+  montFrom(nCtx, u2, u2m)
+
+  var gPt *p256Pt = p256PtNew(io, false)
+  montTo(pCtx, gPt.x, bnFromHex(io, p256GxHex(), 4))
+  montTo(pCtx, gPt.y, bnFromHex(io, p256GyHex(), 4))
+  bnCopy(gPt.z, pCtx.r1, 4)
+
+  var qPt *p256Pt = p256PtNew(io, false)
+  bnCopy(qPt.x, pub.xm, 4)
+  bnCopy(qPt.y, pub.ym, 4)
+  bnCopy(qPt.z, pCtx.r1, 4)
+
+  var r1 *p256Pt = p256ScalarMul(io, pCtx, gPt, bnToBE(io, u1, 32))
+  var r2 *p256Pt = p256ScalarMul(io, pCtx, qPt, bnToBE(io, u2, 32))
+  var pt *p256Pt = p256Add(io, pCtx, r1, r2)
+  if pt.inf || bnIsZero(pt.z, 4) {
+    return false
+  }
+
+  // Affine x = X * Z^{-2} mod p
+  var zInv i64 = bnLimbsAlloc(io, 4)
+  var zInv2 i64 = bnLimbsAlloc(io, 4)
+  var xAffM i64 = bnLimbsAlloc(io, 4)
+  var xAff i64 = bnLimbsAlloc(io, 4)
+  montExp(io, pCtx, zInv, pt.z, p256HexBytes(io, p256PrimeMinus2Hex()))
+  montMul(pCtx, zInv2, zInv, zInv)
+  montMul(pCtx, xAffM, pt.x, zInv2)
+  montFrom(pCtx, xAff, xAffM)
+  if bnCmp(xAff, nCtx.n, 4) >= 0 {
+    bnSubRaw(xAff, xAff, nCtx.n, 4)
+  }
+  return bnCmp(xAff, r, 4) == 0
+}
+
+// P256VerifyDER verifies an ASN.1 DER ECDSA P-256 signature over SHA-256(msg).
+func P256VerifyDER(io *ovid/io.Cap, pub *P256Pub, msg bytes, derSig bytes) bool {
+  var sig *P256Sig, se i64 = ParseP256DER(io, derSig)
+  if se != 0 {
+    return false
+  }
+  var dig bytes = SHA256(io, msg)
+  return P256VerifyDigest(io, pub, dig, sig)
+}

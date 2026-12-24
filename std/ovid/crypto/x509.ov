@@ -1,0 +1,954 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// X.509 signature algorithms and public key types.
+const KEY_UNKNOWN i64 = 0
+const KEY_P256 i64 = 1
+const KEY_RSA i64 = 2
+
+const SIG_UNKNOWN i64 = 0
+const SIG_ECDSA_SHA256 i64 = 1
+const SIG_RSA_SHA256 i64 = 2
+const SIG_RSA_PSS_SHA256 i64 = 3
+
+// SANEntry forms a linked list of DNS names or 4-byte IPv4 addresses on a Cert.
+type SANEntry struct {
+  val bytes
+  next *SANEntry
+}
+
+// Cert holds a parsed X.509 v3 certificate.
+type Cert struct {
+  raw bytes
+  tbs bytes
+  sigAlg i64
+  sig bytes
+  issuerRaw bytes
+  subjectRaw bytes
+  cn bytes
+  notBefore i64
+  notAfter i64
+  keyType i64
+  p256Pub *P256Pub
+  rsaPub *RSAPub
+  isCA bool
+  hasBasicConstraints bool
+  hasMaxPathLen bool
+  maxPathLen i64
+  hasKeyUsage bool
+  keyCertSign bool
+  hasSAN bool
+  sanDNS *SANEntry
+  sanIP *SANEntry
+  next *Cert
+}
+
+// TrustStore holds trusted root CA certificates.
+type TrustStore struct {
+  roots *Cert
+  count i64
+}
+
+type asnTLV struct {
+  tag i64
+  raw bytes
+  val bytes
+  end i64
+}
+
+func asnRead(io *ovid/io.Cap, buf bytes, off i64) (*asnTLV, i64) {
+  var n i64 = len(buf)
+  if off < 0 || (off + 2) > n {
+    return 0 as *asnTLV, -1
+  }
+  var tag i64 = buf[off]
+  if (tag & 31) == 31 {
+    return 0 as *asnTLV, -1
+  }
+  var lb i64 = buf[off + 1]
+  var hdrLen i64 = 2
+  var vlen i64 = lb
+  if (lb & 128) != 0 {
+    var nb i64 = lb & 127
+    if nb == 0 || nb > 4 || ((off + 2) + nb) > n {
+      return 0 as *asnTLV, -1
+    }
+    if buf[off + 2] == 0 {
+      return 0 as *asnTLV, -1
+    }
+    vlen = 0
+    var i i64 = 0
+    while i < nb {
+      vlen = (vlen << 8) | buf[(off + 2) + i]
+      i = i + 1
+    }
+    if vlen < 128 {
+      return 0 as *asnTLV, -1
+    }
+    hdrLen = 2 + nb
+  }
+  if ((off + hdrLen) + vlen) > n {
+    return 0 as *asnTLV, -1
+  }
+  var t *asnTLV = ovid/io.Alloc(io, sizeof(asnTLV)) as *asnTLV
+  t.tag = tag
+  t.end = (off + hdrLen) + vlen
+  t.raw = buf[off : t.end]
+  t.val = buf[off + hdrLen : t.end]
+  return t, 0
+}
+
+func asnExpect(io *ovid/io.Cap, buf bytes, off i64, tag i64) (*asnTLV, i64) {
+  var t *asnTLV, err i64 = asnRead(io, buf, off)
+  if err != 0 || t.tag != tag {
+    return 0 as *asnTLV, -1
+  }
+  return t, 0
+}
+
+func asnOIDBytes(io *ovid/io.Cap, hex bytes) bytes {
+  return p256HexBytes(io, hex)
+}
+
+// parsePSSParams checks RSA-PSS parameters enforce SHA-256 hash, MGF1-SHA256, and saltLen == 32.
+func parsePSSParams(io *ovid/io.Cap, raw bytes) bool {
+  var seq *asnTLV, se i64 = asnExpect(io, raw, 0, 0x30)
+  if se != 0 || seq.end != len(raw) {
+    return false
+  }
+  var sha256OID bytes = asnOIDBytes(io, "608648016503040201")
+  var mgf1OID bytes = asnOIDBytes(io, "2a864886f70d010108")
+  var gotHash bool = false
+  var gotMGF bool = false
+  var saltOK bool = true
+  var pos i64 = 0
+  var sv bytes = seq.val
+  while pos < len(sv) {
+    var elem *asnTLV, ee i64 = asnRead(io, sv, pos)
+    if ee != 0 {
+      return false
+    }
+    if elem.tag == 0xA0 {
+      var alg *asnTLV, ae i64 = asnExpect(io, elem.val, 0, 0x30)
+      if ae != 0 || alg.end != len(elem.val) {
+        return false
+      }
+      var oid *asnTLV, oe i64 = asnExpect(io, alg.val, 0, 0x06)
+      if oe != 0 || !ovid/mem.Eq(oid.val, sha256OID) {
+        return false
+      }
+      gotHash = true
+    } else if elem.tag == 0xA1 {
+      var mgfAlg *asnTLV, me i64 = asnExpect(io, elem.val, 0, 0x30)
+      if me != 0 || mgfAlg.end != len(elem.val) {
+        return false
+      }
+      var oid *asnTLV, oe i64 = asnExpect(io, mgfAlg.val, 0, 0x06)
+      if oe != 0 || !ovid/mem.Eq(oid.val, mgf1OID) {
+        return false
+      }
+      var hAlg *asnTLV, he i64 = asnExpect(io, mgfAlg.val, oid.end, 0x30)
+      if he != 0 || hAlg.end != len(mgfAlg.val) {
+        return false
+      }
+      var hOid *asnTLV, hoe i64 = asnExpect(io, hAlg.val, 0, 0x06)
+      if hoe != 0 || !ovid/mem.Eq(hOid.val, sha256OID) {
+        return false
+      }
+      gotMGF = true
+    } else if elem.tag == 0xA2 {
+      var iv *asnTLV, ie i64 = asnExpect(io, elem.val, 0, 0x02)
+      if ie != 0 || iv.end != len(elem.val) || len(iv.val) != 1 || iv.val[0] != 32 {
+        saltOK = false
+      }
+    }
+    pos = elem.end
+  }
+  return gotHash && gotMGF && saltOK
+}
+
+func parseSigAlgID(io *ovid/io.Cap, alg *asnTLV) i64 {
+  var oid *asnTLV, oe i64 = asnExpect(io, alg.val, 0, 0x06)
+  if oe != 0 {
+    return SIG_UNKNOWN
+  }
+  if ovid/mem.Eq(oid.val, asnOIDBytes(io, "2a8648ce3d040302")) {
+    return SIG_ECDSA_SHA256
+  }
+  if ovid/mem.Eq(oid.val, asnOIDBytes(io, "2a864886f70d01010b")) {
+    return SIG_RSA_SHA256
+  }
+  if ovid/mem.Eq(oid.val, asnOIDBytes(io, "2a864886f70d01010a")) {
+    if oid.end < len(alg.val) && parsePSSParams(io, alg.val[oid.end:len(alg.val)]) {
+      return SIG_RSA_PSS_SHA256
+    }
+  }
+  return SIG_UNKNOWN
+}
+
+func dec2(b bytes, off i64) i64 {
+  var d0 i64 = b[off] - 48
+  var d1 i64 = b[off + 1] - 48
+  if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 {
+    return -1
+  }
+  return (d0 * 10) + d1
+}
+
+func isLeapYear(y i64) bool {
+  return ((y % 4) == 0 && (y % 100) != 0) || (y % 400) == 0
+}
+
+func monthDays(y i64, m i64) i64 {
+  if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+    return 31
+  }
+  if m == 2 {
+    if isLeapYear(y) {
+      return 29
+    }
+    return 28
+  }
+  return 30
+}
+
+func parseASN1Time(t *asnTLV) (i64, i64) {
+  var v bytes = t.val
+  var y i64 = 0
+  var off i64 = 0
+  if t.tag == 0x17 {
+    if len(v) != 13 || v[12] != 90 {
+      return 0, -1
+    }
+    var yy i64 = dec2(v, 0)
+    if yy < 0 {
+      return 0, -1
+    }
+    if yy >= 50 {
+      y = 1900 + yy
+    } else {
+      y = 2000 + yy
+    }
+    off = 2
+  } else if t.tag == 0x18 {
+    if len(v) != 15 || v[14] != 90 {
+      return 0, -1
+    }
+    var yhi i64 = dec2(v, 0)
+    var ylo i64 = dec2(v, 2)
+    if yhi < 0 || ylo < 0 {
+      return 0, -1
+    }
+    y = (yhi * 100) + ylo
+    off = 4
+  } else {
+    return 0, -1
+  }
+  var mo i64 = dec2(v, off)
+  var d i64 = dec2(v, off + 2)
+  var h i64 = dec2(v, off + 4)
+  var mi i64 = dec2(v, off + 6)
+  var s i64 = dec2(v, off + 8)
+  if mo < 1 || mo > 12 || d < 1 || d > monthDays(y, mo) || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 {
+    return 0, -1
+  }
+  var days i64 = 0
+  if y >= 1970 {
+    var cur i64 = 1970
+    while cur < y {
+      days = days + 365
+      if isLeapYear(cur) {
+        days = days + 1
+      }
+      cur = cur + 1
+    }
+  } else {
+    var cur i64 = y
+    while cur < 1970 {
+      days = days - 365
+      if isLeapYear(cur) {
+        days = days - 1
+      }
+      cur = cur + 1
+    }
+  }
+  var cm i64 = 1
+  while cm < mo {
+    days = days + monthDays(y, cm)
+    cm = cm + 1
+  }
+  days = days + (d - 1)
+  return (days * 86400) + (((h * 3600) + (mi * 60)) + s), 0
+}
+
+func extractCN(io *ovid/io.Cap, nameVal bytes) bytes {
+  var cnOID bytes = asnOIDBytes(io, "550403")
+  var cn bytes = nameVal[0:0]
+  var pos i64 = 0
+  while pos < len(nameVal) {
+    var rdn *asnTLV, re i64 = asnExpect(io, nameVal, pos, 0x31)
+    if re != 0 {
+      return cn
+    }
+    var rpos i64 = 0
+    while rpos < len(rdn.val) {
+      var atv *asnTLV, ae i64 = asnExpect(io, rdn.val, rpos, 0x30)
+      if ae != 0 {
+        return cn
+      }
+      var oid *asnTLV, oe i64 = asnExpect(io, atv.val, 0, 0x06)
+      if oe == 0 && ovid/mem.Eq(oid.val, cnOID) {
+        var vs *asnTLV, ve i64 = asnRead(io, atv.val, oid.end)
+        if ve == 0 {
+          cn = vs.val
+        }
+      }
+      rpos = atv.end
+    }
+    pos = rdn.end
+  }
+  return cn
+}
+
+func parseSPKI(io *ovid/io.Cap, spki *asnTLV, c *Cert) i64 {
+  var alg *asnTLV, ae i64 = asnExpect(io, spki.val, 0, 0x30)
+  if ae != 0 {
+    return -1
+  }
+  var koid *asnTLV, oe i64 = asnExpect(io, alg.val, 0, 0x06)
+  if oe != 0 {
+    return -1
+  }
+  var bs *asnTLV, be i64 = asnExpect(io, spki.val, alg.end, 0x03)
+  if be != 0 || bs.end != len(spki.val) || len(bs.val) < 2 || bs.val[0] != 0 {
+    return -1
+  }
+  var keyBytes bytes = bs.val[1:len(bs.val)]
+
+  if ovid/mem.Eq(koid.val, asnOIDBytes(io, "2a8648ce3d0201")) {
+    var curve *asnTLV, ce i64 = asnExpect(io, alg.val, koid.end, 0x06)
+    if ce != 0 || !ovid/mem.Eq(curve.val, asnOIDBytes(io, "2a8648ce3d030107")) {
+      return -1
+    }
+    var pub *P256Pub, pe i64 = ParseP256Pub(io, keyBytes)
+    if pe != 0 {
+      return -1
+    }
+    c.keyType = KEY_P256
+    c.p256Pub = pub
+    return 0
+  }
+
+  if ovid/mem.Eq(koid.val, asnOIDBytes(io, "2a864886f70d010101")) {
+    var rseq *asnTLV, re i64 = asnExpect(io, keyBytes, 0, 0x30)
+    if re != 0 || rseq.end != len(keyBytes) {
+      return -1
+    }
+    var nInt *asnTLV, ne i64 = asnExpect(io, rseq.val, 0, 0x02)
+    if ne != 0 {
+      return -1
+    }
+    var eInt *asnTLV, ee i64 = asnExpect(io, rseq.val, nInt.end, 0x02)
+    if ee != 0 || eInt.end != len(rseq.val) {
+      return -1
+    }
+    if len(nInt.val) == 0 || (nInt.val[0] & 128) != 0 || len(eInt.val) == 0 || (eInt.val[0] & 128) != 0 {
+      return -1
+    }
+    var rpub *RSAPub, rpe i64 = ParseRSAPub(io, nInt.val, eInt.val)
+    if rpe != 0 {
+      return -1
+    }
+    c.keyType = KEY_RSA
+    c.rsaPub = rpub
+    return 0
+  }
+  return -1
+}
+
+func parseExtensions(io *ovid/io.Cap, extsVal bytes, c *Cert) i64 {
+  var seq *asnTLV, se i64 = asnExpect(io, extsVal, 0, 0x30)
+  if se != 0 || seq.end != len(extsVal) {
+    return -1
+  }
+  var bcOID bytes = asnOIDBytes(io, "551d13")
+  var kuOID bytes = asnOIDBytes(io, "551d0f")
+  var sanOID bytes = asnOIDBytes(io, "551d11")
+  var ekuOID bytes = asnOIDBytes(io, "551d25")
+  var skiOID bytes = asnOIDBytes(io, "551d0e")
+  var akiOID bytes = asnOIDBytes(io, "551d23")
+  var serverAuthOID bytes = asnOIDBytes(io, "2b06010505070301")
+  var anyEKUOID bytes = asnOIDBytes(io, "551d2500")
+
+  var pos i64 = 0
+  while pos < len(seq.val) {
+    var ext *asnTLV, ee i64 = asnExpect(io, seq.val, pos, 0x30)
+    if ee != 0 {
+      return -1
+    }
+    var oid *asnTLV, oe i64 = asnExpect(io, ext.val, 0, 0x06)
+    if oe != 0 {
+      return -1
+    }
+    var critical bool = false
+    var nxt i64 = oid.end
+    var cur *asnTLV, ce i64 = asnRead(io, ext.val, nxt)
+    if ce != 0 {
+      return -1
+    }
+    if cur.tag == 0x01 {
+      if len(cur.val) != 1 {
+        return -1
+      }
+      critical = cur.val[0] != 0
+      cur, ce = asnRead(io, ext.val, cur.end)
+      if ce != 0 {
+        return -1
+      }
+    }
+    if cur.tag != 0x04 || cur.end != len(ext.val) {
+      return -1
+    }
+    var ev bytes = cur.val
+
+    if ovid/mem.Eq(oid.val, bcOID) {
+      c.hasBasicConstraints = true
+      var bseq *asnTLV, bse i64 = asnExpect(io, ev, 0, 0x30)
+      if bse != 0 || bseq.end != len(ev) {
+        return -1
+      }
+      var bp i64 = 0
+      if bp < len(bseq.val) {
+        var f1 *asnTLV, f1e i64 = asnRead(io, bseq.val, bp)
+        if f1e != 0 {
+          return -1
+        }
+        if f1.tag == 0x01 {
+          c.isCA = len(f1.val) == 1 && f1.val[0] != 0
+          bp = f1.end
+        }
+        if bp < len(bseq.val) {
+          var f2 *asnTLV, f2e i64 = asnExpect(io, bseq.val, bp, 0x02)
+          if f2e != 0 || f2.end != len(bseq.val) || len(f2.val) == 0 || (f2.val[0] & 128) != 0 {
+            return -1
+          }
+          var pl i64 = 0
+          var pi i64 = 0
+          while pi < len(f2.val) && pi < 4 {
+            pl = (pl << 8) | f2.val[pi]
+            pi = pi + 1
+          }
+          c.hasMaxPathLen = true
+          c.maxPathLen = pl
+        }
+      }
+    } else if ovid/mem.Eq(oid.val, kuOID) {
+      var kub *asnTLV, ke i64 = asnExpect(io, ev, 0, 0x03)
+      if ke != 0 || kub.end != len(ev) || len(kub.val) < 2 {
+        return -1
+      }
+      c.hasKeyUsage = true
+      c.keyCertSign = (kub.val[1] & 4) != 0
+    } else if ovid/mem.Eq(oid.val, sanOID) {
+      c.hasSAN = true
+      var sseq *asnTLV, sse i64 = asnExpect(io, ev, 0, 0x30)
+      if sse != 0 || sseq.end != len(ev) {
+        return -1
+      }
+      var sp i64 = 0
+      while sp < len(sseq.val) {
+        var gn *asnTLV, gne i64 = asnRead(io, sseq.val, sp)
+        if gne != 0 {
+          return -1
+        }
+        if gn.tag == 0x82 {
+          var e *SANEntry = ovid/io.Alloc(io, sizeof(SANEntry)) as *SANEntry
+          e.val = gn.val
+          e.next = c.sanDNS
+          c.sanDNS = e
+        } else if gn.tag == 0x87 && len(gn.val) == 4 {
+          var e *SANEntry = ovid/io.Alloc(io, sizeof(SANEntry)) as *SANEntry
+          e.val = gn.val
+          e.next = c.sanIP
+          c.sanIP = e
+        }
+        sp = gn.end
+      }
+    } else if ovid/mem.Eq(oid.val, ekuOID) {
+      if critical {
+        var eseq *asnTLV, ese i64 = asnExpect(io, ev, 0, 0x30)
+        if ese != 0 || eseq.end != len(ev) {
+          return -1
+        }
+        var ep i64 = 0
+        var okEKU bool = false
+        while ep < len(eseq.val) {
+          var eoid *asnTLV, eoe i64 = asnExpect(io, eseq.val, ep, 0x06)
+          if eoe != 0 {
+            return -1
+          }
+          if ovid/mem.Eq(eoid.val, serverAuthOID) || ovid/mem.Eq(eoid.val, anyEKUOID) {
+            okEKU = true
+          }
+          ep = eoid.end
+        }
+        if !okEKU {
+          return -1
+        }
+      }
+    } else if !ovid/mem.Eq(oid.val, skiOID) && !ovid/mem.Eq(oid.val, akiOID) {
+      if critical {
+        return -1
+      }
+    }
+    pos = ext.end
+  }
+  return 0
+}
+
+// ParseCertDER parses and validates the ASN.1 DER structure of an X.509 certificate.
+func ParseCertDER(io *ovid/io.Cap, der bytes) (*Cert, i64) {
+  var buf bytes = ovid/io.AllocBytes(io, len(der))
+  ovid/mem.Copy(buf, der)
+
+  var top *asnTLV, te i64 = asnExpect(io, buf, 0, 0x30)
+  if te != 0 || top.end != len(buf) {
+    return 0 as *Cert, -1
+  }
+  var tbs *asnTLV, tbe i64 = asnExpect(io, top.val, 0, 0x30)
+  if tbe != 0 {
+    return 0 as *Cert, -1
+  }
+  var alg *asnTLV, ae i64 = asnExpect(io, top.val, tbs.end, 0x30)
+  if ae != 0 {
+    return 0 as *Cert, -1
+  }
+  var sigBS *asnTLV, se i64 = asnExpect(io, top.val, alg.end, 0x03)
+  if se != 0 || sigBS.end != len(top.val) || len(sigBS.val) < 1 || sigBS.val[0] != 0 {
+    return 0 as *Cert, -1
+  }
+
+  var outerAlg i64 = parseSigAlgID(io, alg)
+  if outerAlg == SIG_UNKNOWN {
+    return 0 as *Cert, -1
+  }
+
+  var tp i64 = 0
+  var first *asnTLV, fe i64 = asnRead(io, tbs.val, tp)
+  if fe != 0 {
+    return 0 as *Cert, -1
+  }
+  if first.tag == 0xA0 {
+    tp = first.end
+  }
+  var serial *asnTLV, sre i64 = asnExpect(io, tbs.val, tp, 0x02)
+  if sre != 0 {
+    return 0 as *Cert, -1
+  }
+  var innerAlg *asnTLV, iae i64 = asnExpect(io, tbs.val, serial.end, 0x30)
+  if iae != 0 || !ovid/mem.Eq(innerAlg.raw, alg.raw) {
+    return 0 as *Cert, -1
+  }
+  var issuer *asnTLV, ise i64 = asnExpect(io, tbs.val, innerAlg.end, 0x30)
+  if ise != 0 {
+    return 0 as *Cert, -1
+  }
+  var validity *asnTLV, ve i64 = asnExpect(io, tbs.val, issuer.end, 0x30)
+  if ve != 0 {
+    return 0 as *Cert, -1
+  }
+  var nbTLV *asnTLV, nbe i64 = asnRead(io, validity.val, 0)
+  if nbe != 0 {
+    return 0 as *Cert, -1
+  }
+  var naTLV *asnTLV, nae i64 = asnRead(io, validity.val, nbTLV.end)
+  if nae != 0 || naTLV.end != len(validity.val) {
+    return 0 as *Cert, -1
+  }
+  var nb i64, nbte i64 = parseASN1Time(nbTLV)
+  var na i64, nate i64 = parseASN1Time(naTLV)
+  if nbte != 0 || nate != 0 || na < nb {
+    return 0 as *Cert, -1
+  }
+
+  var subject *asnTLV, sje i64 = asnExpect(io, tbs.val, validity.end, 0x30)
+  if sje != 0 {
+    return 0 as *Cert, -1
+  }
+  var spki *asnTLV, ske i64 = asnExpect(io, tbs.val, subject.end, 0x30)
+  if ske != 0 {
+    return 0 as *Cert, -1
+  }
+
+  var c *Cert = ovid/io.Alloc(io, sizeof(Cert)) as *Cert
+  c.raw = buf
+  c.tbs = tbs.raw
+  c.sigAlg = outerAlg
+  c.sig = sigBS.val[1:len(sigBS.val)]
+  c.issuerRaw = issuer.raw
+  c.subjectRaw = subject.raw
+  c.cn = extractCN(io, subject.val)
+  c.notBefore = nb
+  c.notAfter = na
+  if parseSPKI(io, spki, c) != 0 {
+    return 0 as *Cert, -1
+  }
+
+  tp = spki.end
+  while tp < len(tbs.val) {
+    var opt *asnTLV, oe i64 = asnRead(io, tbs.val, tp)
+    if oe != 0 {
+      return 0 as *Cert, -1
+    }
+    if opt.tag == 0xA3 {
+      if parseExtensions(io, opt.val, c) != 0 {
+        return 0 as *Cert, -1
+      }
+    } else if opt.tag != 0x81 && opt.tag != 0x82 {
+      return 0 as *Cert, -1
+    }
+    tp = opt.end
+  }
+  return c, 0
+}
+
+// CertSetNext attaches tail as the next certificate in c's chain list.
+func CertSetNext(c *Cert, tail *Cert) i64 {
+  if c == 0 as *Cert {
+    return -1
+  }
+  c.next = tail
+  return 0
+}
+
+// CertVerifyECDSASHA256 verifies sig over msg under c's NIST P-256 public key.
+func CertVerifyECDSASHA256(io *ovid/io.Cap, c *Cert, msg bytes, sig bytes) bool {
+  if c == 0 as *Cert || c.keyType != KEY_P256 {
+    return false
+  }
+  return P256VerifyDER(io, c.p256Pub, msg, sig)
+}
+
+// CertVerifyRSAPSSSHA256 verifies RSA-PSS-SHA256 sig over msg under c's RSA public key.
+func CertVerifyRSAPSSSHA256(io *ovid/io.Cap, c *Cert, msg bytes, sig bytes) bool {
+  if c == 0 as *Cert || c.keyType != KEY_RSA {
+    return false
+  }
+  return RSAVerifyPSSSHA256(io, c.rsaPub, msg, sig)
+}
+
+func b64Val(ch i64) i64 {
+  if ch >= 65 && ch <= 90 {
+    return ch - 65
+  }
+  if ch >= 97 && ch <= 122 {
+    return (ch - 97) + 26
+  }
+  if ch >= 48 && ch <= 57 {
+    return (ch - 48) + 52
+  }
+  if ch == 43 {
+    return 62
+  }
+  if ch == 47 {
+    return 63
+  }
+  return -1
+}
+
+func decodeBase64(io *ovid/io.Cap, src bytes) (bytes, i64) {
+  var clean *ovid/mem.Buf = ovid/mem.New(io, len(src))
+  var i i64 = 0
+  while i < len(src) {
+    var ch i64 = src[i]
+    if ch != 10 && ch != 13 && ch != 32 && ch != 9 {
+      ovid/mem.WByte(io, clean, ch)
+    }
+    i = i + 1
+  }
+  var b bytes = ovid/mem.Bytes(clean)
+  if len(b) == 0 || (len(b) % 4) != 0 {
+    return src[0:0], -1
+  }
+  var out *ovid/mem.Buf = ovid/mem.New(io, ((len(b) / 4) * 3) + 4)
+  i = 0
+  while i < len(b) {
+    var c0 i64 = b64Val(b[i])
+    var c1 i64 = b64Val(b[i + 1])
+    var p2 bool = b[i + 2] == 61
+    var p3 bool = b[i + 3] == 61
+    var c2 i64 = 0
+    var c3 i64 = 0
+    if c0 < 0 || c1 < 0 {
+      return src[0:0], -1
+    }
+    if p2 && !p3 {
+      return src[0:0], -1
+    }
+    if !p2 {
+      c2 = b64Val(b[i + 2])
+      if c2 < 0 {
+        return src[0:0], -1
+      }
+    }
+    if !p3 {
+      c3 = b64Val(b[i + 3])
+      if c3 < 0 {
+        return src[0:0], -1
+      }
+    }
+    var triple i64 = (((c0 << 18) | (c1 << 12)) | (c2 << 6)) | c3
+    ovid/mem.WByte(io, out, (triple >> 16) & 255)
+    if !p2 {
+      ovid/mem.WByte(io, out, (triple >> 8) & 255)
+    }
+    if !p3 {
+      ovid/mem.WByte(io, out, triple & 255)
+    }
+    if (p2 || p3) && ((i + 4) != len(b)) {
+      return src[0:0], -1
+    }
+    i = i + 4
+  }
+  return ovid/mem.Bytes(out), 0
+}
+
+func trimCR(ln bytes) bytes {
+  var n i64 = len(ln)
+  if n > 0 && ln[n - 1] == 13 {
+    return ln[0 : n - 1]
+  }
+  return ln
+}
+
+// LoadTrustStorePEM parses all supported PEM CERTIFICATE blocks from pem into a TrustStore.
+// Returns -1 if pem contains no valid supported root certificates.
+func LoadTrustStorePEM(io *ovid/io.Cap, pem bytes) (*TrustStore, i64) {
+  var ts *TrustStore = ovid/io.Alloc(io, sizeof(TrustStore)) as *TrustStore
+  var beginTag bytes = "-----BEGIN CERTIFICATE-----"
+  var endTag bytes = "-----END CERTIFICATE-----"
+  var pos i64 = 0
+  var n i64 = len(pem)
+  var inBlock bool = false
+  var body *ovid/mem.Buf = 0 as *ovid/mem.Buf
+
+  while pos < n {
+    var le i64 = pos
+    while le < n && pem[le] != 10 {
+      le = le + 1
+    }
+    var ln bytes = trimCR(pem[pos:le])
+    if le < n {
+      pos = le + 1
+    } else {
+      pos = n
+    }
+    if !inBlock {
+      if ovid/mem.Eq(ln, beginTag) {
+        inBlock = true
+        body = ovid/mem.New(io, 2048)
+      }
+    } else if ovid/mem.Eq(ln, endTag) {
+      inBlock = false
+      var der bytes, be i64 = decodeBase64(io, ovid/mem.Bytes(body))
+      if be == 0 {
+        var cert *Cert, ce i64 = ParseCertDER(io, der)
+        if ce == 0 {
+          cert.next = ts.roots
+          ts.roots = cert
+          ts.count = ts.count + 1
+        }
+      }
+    } else {
+      ovid/mem.WBytes(io, body, ln)
+    }
+  }
+  if ts.count == 0 {
+    return 0 as *TrustStore, -1
+  }
+  return ts, 0
+}
+
+// LoadTrustStoreFile reads a PEM CA bundle file at path and parses it into a TrustStore.
+func LoadTrustStoreFile(io *ovid/io.Cap, path bytes) (*TrustStore, i64) {
+  var data bytes, re i64 = ovid/io.ReadFile(io, path)
+  if re != 0 {
+    return 0 as *TrustStore, re
+  }
+  return LoadTrustStorePEM(io, data)
+}
+
+// CertCheckSignatureFrom verifies child's signature using parent's public key.
+func CertCheckSignatureFrom(io *ovid/io.Cap, child *Cert, parent *Cert) bool {
+  if child == 0 as *Cert || parent == 0 as *Cert {
+    return false
+  }
+  if child.sigAlg == SIG_ECDSA_SHA256 && parent.keyType == KEY_P256 {
+    return P256VerifyDER(io, parent.p256Pub, child.tbs, child.sig)
+  }
+  if child.sigAlg == SIG_RSA_SHA256 && parent.keyType == KEY_RSA {
+    return RSAVerifyPKCS1v15SHA256(io, parent.rsaPub, child.tbs, child.sig)
+  }
+  if child.sigAlg == SIG_RSA_PSS_SHA256 && parent.keyType == KEY_RSA {
+    return RSAVerifyPSSSHA256(io, parent.rsaPub, child.tbs, child.sig)
+  }
+  return false
+}
+
+func foldASCII(ch i64) i64 {
+  if ch >= 65 && ch <= 90 {
+    return ch + 32
+  }
+  return ch
+}
+
+func eqFoldASCII(a bytes, b bytes) bool {
+  if len(a) != len(b) {
+    return false
+  }
+  var i i64 = 0
+  while i < len(a) {
+    if foldASCII(a[i]) != foldASCII(b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+func countDots(s bytes) i64 {
+  var c i64 = 0
+  var i i64 = 0
+  while i < len(s) {
+    if s[i] == 46 {
+      c = c + 1
+    }
+    i = i + 1
+  }
+  return c
+}
+
+func matchDNSName(pattern bytes, host bytes) bool {
+  if len(pattern) == 0 || len(host) == 0 {
+    return false
+  }
+  if len(pattern) >= 3 && pattern[0] == 42 && pattern[1] == 46 {
+    var rest bytes = pattern[2:len(pattern)]
+    // Wildcard must cover at least two trailing labels (*.example.com) and match exactly one label.
+    if countDots(rest) < 1 {
+      return false
+    }
+    var dot i64 = 0
+    while dot < len(host) && host[dot] != 46 {
+      dot = dot + 1
+    }
+    if dot == 0 || dot >= len(host) {
+      return false
+    }
+    return eqFoldASCII(rest, host[dot + 1 : len(host)])
+  }
+  return eqFoldASCII(pattern, host)
+}
+
+// CertMatchHost reports whether cert validates host (IPv4 or DNS hostname, RFC 6125).
+func CertMatchHost(cert *Cert, host bytes) bool {
+  if cert == 0 as *Cert || len(host) == 0 {
+    return false
+  }
+  var ip i64, ie i64 = ovid/io.ParseIPv4(host)
+  if ie == 0 {
+    var p *SANEntry = cert.sanIP
+    while p != 0 as *SANEntry {
+      var v bytes = p.val
+      var packed i64 = (((v[0] << 24) | (v[1] << 16)) | (v[2] << 8)) | v[3]
+      if packed == ip {
+        return true
+      }
+      p = p.next
+    }
+    return false
+  }
+  if cert.hasSAN {
+    var p *SANEntry = cert.sanDNS
+    while p != 0 as *SANEntry {
+      if matchDNSName(p.val, host) {
+        return true
+      }
+      p = p.next
+    }
+    return false
+  }
+  return matchDNSName(cert.cn, host)
+}
+
+func isRootAllowed(r *Cert, isLeaf bool) bool {
+  if r.hasKeyUsage && !isLeaf && !r.keyCertSign {
+    return false
+  }
+  if r.hasBasicConstraints && !isLeaf && !r.isCA {
+    return false
+  }
+  return true
+}
+
+func isInterAllowed(c *Cert, caDepth i64) bool {
+  if !c.isCA {
+    return false
+  }
+  if c.hasKeyUsage && !c.keyCertSign {
+    return false
+  }
+  if c.hasMaxPathLen && caDepth > c.maxPathLen {
+    return false
+  }
+  return true
+}
+
+// VerifyChain validates leaf (and optional leaf.next intermediates) against store at nowSec for host.
+func VerifyChain(io *ovid/io.Cap, store *TrustStore, leaf *Cert, nowSec i64, host bytes) i64 {
+  if store == 0 as *TrustStore || leaf == 0 as *Cert || nowSec <= 0 {
+    return -1
+  }
+  if !CertMatchHost(leaf, host) {
+    return -1
+  }
+  var cur *Cert = leaf
+  var depth i64 = 0
+  while depth < 8 {
+    if nowSec < cur.notBefore || nowSec > cur.notAfter {
+      return -1
+    }
+    var r *Cert = store.roots
+    while r != 0 as *Cert {
+      if nowSec >= r.notBefore && nowSec <= r.notAfter {
+        if ovid/mem.Eq(r.raw, cur.raw) {
+          return 0
+        }
+        if ovid/mem.Eq(cur.issuerRaw, r.subjectRaw) && isRootAllowed(r, false) && CertCheckSignatureFrom(io, cur, r) {
+          return 0
+        }
+      }
+      r = r.next
+    }
+    var nextCert *Cert = 0 as *Cert
+    var cand *Cert = leaf.next
+    var steps i64 = 0
+    while cand != 0 as *Cert && steps < 16 {
+      if cand != cur && ovid/mem.Eq(cur.issuerRaw, cand.subjectRaw) && isInterAllowed(cand, depth) && nowSec >= cand.notBefore && nowSec <= cand.notAfter && CertCheckSignatureFrom(io, cur, cand) {
+        nextCert = cand
+        steps = 16
+      } else {
+        cand = cand.next
+        steps = steps + 1
+      }
+    }
+    if nextCert == 0 as *Cert {
+      return -1
+    }
+    cur = nextCert
+    depth = depth + 1
+  }
+  return -1
+}

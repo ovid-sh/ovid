@@ -1,0 +1,213 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// RSAPub holds a validated RSA public key (1024..4096 bits, odd N, odd e >= 3).
+type RSAPub struct {
+  n bytes
+  e bytes
+  bits i64
+}
+
+func stripZeroBytes(b bytes) bytes {
+  var i i64 = 0
+  var n i64 = len(b)
+  while i < n && b[i] == 0 {
+    i = i + 1
+  }
+  return b[i:n]
+}
+
+func byteTopBit(v i64) i64 {
+  var b i64 = 0
+  while v > 0 {
+    b = b + 1
+    v = v >> 1
+  }
+  return b
+}
+
+// ParseRSAPub validates modulus n and public exponent e (big-endian unsigned integers).
+func ParseRSAPub(io *ovid/io.Cap, n bytes, e bytes) (*RSAPub, i64) {
+  var ns bytes = stripZeroBytes(n)
+  var es bytes = stripZeroBytes(e)
+  if len(ns) < 128 || len(ns) > 512 || (ns[len(ns) - 1] & 1) == 0 {
+    return 0 as *RSAPub, -1
+  }
+  if len(es) == 0 || len(es) > 8 || (es[len(es) - 1] & 1) == 0 {
+    return 0 as *RSAPub, -1
+  }
+  if len(es) == 1 && es[0] < 3 {
+    return 0 as *RSAPub, -1
+  }
+  var bits i64 = ((len(ns) - 1) * 8) + byteTopBit(ns[0])
+  if bits < 1024 || bits > 4096 {
+    return 0 as *RSAPub, -1
+  }
+  var nc bytes = ovid/io.AllocBytes(io, len(ns))
+  var ec bytes = ovid/io.AllocBytes(io, len(es))
+  ovid/mem.Copy(nc, ns)
+  ovid/mem.Copy(ec, es)
+  var pub *RSAPub = ovid/io.Alloc(io, sizeof(RSAPub)) as *RSAPub
+  pub.n = nc
+  pub.e = ec
+  pub.bits = bits
+  return pub, 0
+}
+
+func cmpBE(a bytes, b bytes) i64 {
+  var n i64 = len(a)
+  if n != len(b) {
+    if n < len(b) {
+      return -1
+    }
+    return 1
+  }
+  var i i64 = 0
+  while i < n {
+    if a[i] != b[i] {
+      if a[i] < b[i] {
+        return -1
+      }
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+func rsaPublicRaw(io *ovid/io.Cap, pub *RSAPub, sig bytes) (bytes, i64) {
+  if pub == 0 as *RSAPub || len(sig) != len(pub.n) {
+    return sig[0:0], -1
+  }
+  if cmpBE(sig, pub.n) >= 0 {
+    return sig[0:0], -1
+  }
+  var k i64 = (len(pub.n) + 7) / 8
+  var nLimbs i64 = bnFromBE(io, pub.n, k)
+  var ctx *MontCtx, me i64 = montNew(io, nLimbs, k)
+  if me != 0 {
+    return sig[0:0], -1
+  }
+  var sLimbs i64 = bnFromBE(io, sig, k)
+  var sMon i64 = bnLimbsAlloc(io, k)
+  var mMon i64 = bnLimbsAlloc(io, k)
+  var mLimbs i64 = bnLimbsAlloc(io, k)
+  montTo(ctx, sMon, sLimbs)
+  montExp(io, ctx, mMon, sMon, pub.e)
+  montFrom(ctx, mLimbs, mMon)
+  return bnToBE(io, mLimbs, len(pub.n)), 0
+}
+
+func rsaSha256DigestInfoHex() bytes {
+  return "3031300d060960864801650304020105000420"
+}
+
+// RSAVerifyPKCS1v15SHA256 verifies an RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 signature over msg.
+func RSAVerifyPKCS1v15SHA256(io *ovid/io.Cap, pub *RSAPub, msg bytes, sig bytes) bool {
+  var em bytes, re i64 = rsaPublicRaw(io, pub, sig)
+  if re != 0 {
+    return false
+  }
+  var k i64 = len(em)
+  var tLen i64 = 51
+  if k < (tLen + 11) {
+    return false
+  }
+  if em[0] != 0 || em[1] != 1 {
+    return false
+  }
+  var psEnd i64 = k - tLen
+  var i i64 = 2
+  while i < (psEnd - 1) {
+    if em[i] != 255 {
+      return false
+    }
+    i = i + 1
+  }
+  if em[psEnd - 1] != 0 {
+    return false
+  }
+  var prefix bytes = p256HexBytes(io, rsaSha256DigestInfoHex())
+  if !ConstEq(em[psEnd : psEnd + 19], prefix) {
+    return false
+  }
+  var digest bytes = SHA256(io, msg)
+  return ConstEq(em[psEnd + 19 : k], digest)
+}
+
+func mgf1SHA256(io *ovid/io.Cap, seed bytes, maskLen i64) bytes {
+  var out *ovid/mem.Buf = ovid/mem.New(io, maskLen + 32)
+  var in bytes = ovid/io.AllocBytes(io, len(seed) + 4)
+  ovid/mem.CopyN(ptr(in), ptr(seed), len(seed))
+  var ctr i64 = 0
+  while out.len < maskLen {
+    store8(ptr(in) + len(seed) + 0, (ctr >> 24) & 255)
+    store8(ptr(in) + len(seed) + 1, (ctr >> 16) & 255)
+    store8(ptr(in) + len(seed) + 2, (ctr >> 8) & 255)
+    store8(ptr(in) + len(seed) + 3, ctr & 255)
+    ovid/mem.WBytes(io, out, SHA256(io, in))
+    ctr = ctr + 1
+  }
+  return ovid/mem.Bytes(out)[0:maskLen]
+}
+
+// RSAVerifyPSSSHA256 verifies an RFC 8017 RSASSA-PSS SHA-256 signature (MGF1-SHA256, 32-byte salt).
+func RSAVerifyPSSSHA256(io *ovid/io.Cap, pub *RSAPub, msg bytes, sig bytes) bool {
+  var em bytes, re i64 = rsaPublicRaw(io, pub, sig)
+  if re != 0 {
+    return false
+  }
+  var emBits i64 = pub.bits - 1
+  var emLen i64 = (emBits + 7) / 8
+  if len(em) > emLen {
+    if em[0] != 0 || (len(em) - emLen) != 1 {
+      return false
+    }
+    em = em[1:len(em)]
+  }
+  if len(em) != emLen || emLen < 66 {
+    return false
+  }
+  if em[emLen - 1] != 0xbc {
+    return false
+  }
+  var unusedBits i64 = (8 * emLen) - emBits
+  var validBits i64 = 8 - unusedBits
+  if unusedBits > 0 && (em[0] >> validBits) != 0 {
+    return false
+  }
+
+  var dbLen i64 = emLen - 33
+  var maskedDB bytes = em[0:dbLen]
+  var h bytes = em[dbLen : dbLen + 32]
+  var dbMask bytes = mgf1SHA256(io, h, dbLen)
+  var db bytes = ovid/io.AllocBytes(io, dbLen)
+  var i i64 = 0
+  while i < dbLen {
+    store8(ptr(db) + i, maskedDB[i] ^ dbMask[i])
+    i = i + 1
+  }
+  if unusedBits > 0 {
+    store8(ptr(db), db[0] & (255 >> unusedBits))
+  }
+  var psLen i64 = dbLen - 33
+  i = 0
+  while i < psLen {
+    if db[i] != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  if db[psLen] != 1 {
+    return false
+  }
+  var salt bytes = db[psLen + 1 : dbLen]
+  var mHash bytes = SHA256(io, msg)
+  var mp bytes = ovid/io.AllocBytes(io, 72)
+  ovid/mem.CopyN(ptr(mp) + 8, ptr(mHash), 32)
+  ovid/mem.CopyN(ptr(mp) + 40, ptr(salt), 32)
+  var hp bytes = SHA256(io, mp)
+  return ConstEq(h, hp)
+}

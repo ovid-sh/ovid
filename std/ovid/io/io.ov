@@ -88,6 +88,7 @@ const SYS_LISTEN i64 = 50
 const SYS_GETSOCKNAME i64 = 51
 const SYS_SETSOCKOPT i64 = 54
 const SYS_ACCEPT4 i64 = 288
+const SYS_GETRANDOM i64 = 318
 const F_SETLK i64 = 6
 const F_SETLKW i64 = 7
 
@@ -102,6 +103,7 @@ const SO_REUSEADDR i64 = 2
 const SO_ERROR i64 = 4
 const POLLIN i64 = 1
 const POLLOUT i64 = 4
+const CLOCK_REALTIME i64 = 0
 const CLOCK_MONOTONIC i64 = 1
 
 // Flock operations (SYS_FLOCK).
@@ -1855,4 +1857,80 @@ func ListenerClose(l *Listener) i64 {
   var fd i64 = l.fd
   l.fd = -1
   return Code(syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0))
+}
+
+// RandomBytes fills dst with cryptographically strong random bytes from getrandom(2).
+func RandomBytes(io *Cap, dst bytes) i64 {
+  if io == 0 as *Cap {
+    return E_INVAL
+  }
+  var n i64 = len(dst)
+  if n == 0 {
+    return 0
+  }
+  var off i64 = 0
+  while off < n {
+    var r i64 = syscall(SYS_GETRANDOM, ptr(dst) + off, n - off, 0, 0, 0, 0)
+    if r > 0 {
+      off = off + r
+    } else if r == 0 {
+      return E_IO
+    } else {
+      var e i64 = Code(r)
+      if e != E_INTR {
+        return e
+      }
+    }
+  }
+  return 0
+}
+
+// UnixSec returns the current CLOCK_REALTIME seconds since the Unix epoch, or -1 on error.
+func UnixSec(io *Cap) i64 {
+  if io == 0 as *Cap {
+    return -1
+  }
+  var ts i64 = Alloc(io, 16)
+  var r i64 = syscall(SYS_CLOCK_GETTIME, CLOCK_REALTIME, ts, 0, 0, 0, 0)
+  if r < 0 {
+    return -1
+  }
+  return load64(ts)
+}
+
+// Getenv returns a copy of the environment variable named name, or E_NOENT if unset.
+func Getenv(io *Cap, name bytes) (bytes, i64) {
+  if io == 0 as *Cap || io.argv == 0 || io.argc < 0 || len(name) == 0 {
+    return bytes(0, 0), E_INVAL
+  }
+  var envp i64 = io.argv + ((io.argc + 1) * 8)
+  while load64(envp) != 0 {
+    var ent i64 = load64(envp)
+    var elen i64 = CLen(ent)
+    if elen > len(name) && load8(ent + len(name)) == 61 {
+      var eq bool = true
+      var i i64 = 0
+      while i < len(name) {
+        if load8(ent + i) != name[i] {
+          eq = false
+          i = len(name)
+        } else {
+          i = i + 1
+        }
+      }
+      if eq {
+        var vlen i64 = (elen - len(name)) - 1
+        var out bytes = AllocBytes(io, vlen)
+        var j i64 = 0
+        var vp i64 = (ent + len(name)) + 1
+        while j < vlen {
+          store8(ptr(out) + j, load8(vp + j))
+          j = j + 1
+        }
+        return out, 0
+      }
+    }
+    envp = envp + 8
+  }
+  return bytes(0, 0), E_NOENT
 }

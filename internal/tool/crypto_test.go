@@ -56,6 +56,33 @@ func main(io *ovid/io.Cap) i64 {
 	}
 }
 
+func TestRandomBytesIncludesGetrandom(t *testing.T) {
+	dir := mkmod(t, demo(`package demo
+import ovid/io
+
+func main(io *ovid/io.Cap) i64 {
+  var buf bytes = ovid/io.AllocBytes(io, 32)
+  if ovid/io.RandomBytes(io, buf) != 0 {
+    return 1
+  }
+  return 0
+}
+`))
+	bin := filepath.Join(t.TempDir(), "randprog")
+	var b bytes.Buffer
+	if code := Build(dir, bin, &b); code != ExitOK {
+		t.Fatalf("Build randprog exit=%d:\n%s", code, b.String())
+	}
+	sum := last(t, b.String())
+	var syscalls []int
+	for _, v := range sum["syscalls"].([]any) {
+		syscalls = append(syscalls, int(v.(float64)))
+	}
+	if want := []int{1, 9, 60, 318}; !reflect.DeepEqual(syscalls, want) {
+		t.Fatalf("rand syscalls=%v, want %v", syscalls, want)
+	}
+}
+
 func TestCryptoVerify(t *testing.T) {
 	needZ3(t)
 	dir := mkmod(t, demo(`package demo

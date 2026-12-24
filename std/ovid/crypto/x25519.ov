@@ -1,0 +1,249 @@
+package ovid/crypto
+
+import ovid/io
+
+func gfSwap(p i64, q i64, b i64) i64 {
+  var c i64 = 0 - (b & 1)
+  var i i64 = 0
+  while i < 16 {
+    var pi i64 = load64(p + (i * 8))
+    var qi i64 = load64(q + (i * 8))
+    var t i64 = c & (pi ^ qi)
+    store64(p + (i * 8), pi ^ t)
+    store64(q + (i * 8), qi ^ t)
+    i = i + 1
+  }
+  return 0
+}
+
+func gfCarry(o i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    var oi i64 = load64(o + (i * 8)) + 65536
+    var c i64 = oi >> 16
+    store64(o + (i * 8), oi - (c << 16))
+    if i < 15 {
+      var nx i64 = (i + 1) * 8
+      store64(o + nx, load64(o + nx) + (c - 1))
+    } else {
+      store64(o, load64(o) + (38 * (c - 1)))
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+func gfAdd(o i64, a i64, b i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    store64(o + (i * 8), load64(a + (i * 8)) + load64(b + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+func gfSub(o i64, a i64, b i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    store64(o + (i * 8), load64(a + (i * 8)) - load64(b + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+func gfMul(io *ovid/io.Cap, o i64, a i64, b i64) i64 {
+  var t i64 = ovid/io.Alloc(io, 256)
+  var i i64 = 0
+  while i < 16 {
+    var ai i64 = load64(a + (i * 8))
+    var j i64 = 0
+    while j < 16 {
+      var idx i64 = (i + j) * 8
+      store64(t + idx, load64(t + idx) + (ai * load64(b + (j * 8))))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < 15 {
+    store64(t + (i * 8), load64(t + (i * 8)) + (38 * load64(t + ((i + 16) * 8))))
+    i = i + 1
+  }
+  i = 0
+  while i < 16 {
+    store64(o + (i * 8), load64(t + (i * 8)))
+    i = i + 1
+  }
+  gfCarry(o)
+  gfCarry(o)
+  return 0
+}
+
+func gfSqr(io *ovid/io.Cap, o i64, a i64) i64 {
+  return gfMul(io, o, a, a)
+}
+
+func gfUnpack(o i64, n bytes) i64 {
+  var i i64 = 0
+  while i < 16 {
+    var v i64 = n[2 * i] + (n[(2 * i) + 1] << 8)
+    store64(o + (i * 8), v)
+    i = i + 1
+  }
+  return 0
+}
+
+func gfPack(io *ovid/io.Cap, o bytes, n i64) i64 {
+  var t i64 = ovid/io.Alloc(io, 128)
+  var m i64 = ovid/io.Alloc(io, 128)
+  var i i64 = 0
+  while i < 16 {
+    store64(t + (i * 8), load64(n + (i * 8)))
+    i = i + 1
+  }
+  gfCarry(t)
+  gfCarry(t)
+  gfCarry(t)
+  var j i64 = 0
+  while j < 2 {
+    store64(m, load64(t) - 0xffed)
+    i = 1
+    while i < 15 {
+      var prev i64 = load64(m + ((i - 1) * 8))
+      store64(m + (i * 8), (load64(t + (i * 8)) - 0xffff) - ((prev >> 16) & 1))
+      store64(m + ((i - 1) * 8), prev & 0xffff)
+      i = i + 1
+    }
+    var p14 i64 = load64(m + (14 * 8))
+    store64(m + (15 * 8), (load64(t + (15 * 8)) - 0x7fff) - ((p14 >> 16) & 1))
+    var b i64 = (load64(m + (15 * 8)) >> 16) & 1
+    store64(m + (14 * 8), p14 & 0xffff)
+    gfSwap(t, m, 1 - b)
+    j = j + 1
+  }
+  i = 0
+  while i < 16 {
+    var v i64 = load64(t + (i * 8))
+    store8(ptr(o) + (2 * i), v & 255)
+    store8(ptr(o) + (2 * i) + 1, v >> 8)
+    i = i + 1
+  }
+  return 0
+}
+
+func gfInv(io *ovid/io.Cap, o i64, a i64) i64 {
+  var c i64 = ovid/io.Alloc(io, 128)
+  var i i64 = 0
+  while i < 16 {
+    store64(c + (i * 8), load64(a + (i * 8)))
+    i = i + 1
+  }
+  var k i64 = 253
+  while k >= 0 {
+    gfSqr(io, c, c)
+    if k != 2 && k != 4 {
+      gfMul(io, c, c, a)
+    }
+    k = k - 1
+  }
+  i = 0
+  while i < 16 {
+    store64(o + (i * 8), load64(c + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+// X25519 computes the RFC 7748 X25519 shared secret (or public key when point is the basepoint).
+// Rejects malformed lengths or all-zero low-order outputs, returning -1.
+func X25519(io *ovid/io.Cap, scalar bytes, point bytes) (bytes, i64) {
+  if len(scalar) != 32 || len(point) != 32 {
+    return scalar[0:0], -1
+  }
+  var z bytes = ovid/io.AllocBytes(io, 32)
+  var i i64 = 0
+  while i < 32 {
+    store8(ptr(z) + i, scalar[i])
+    i = i + 1
+  }
+  store8(ptr(z), z[0] & 248)
+  store8(ptr(z) + 31, (z[31] & 127) | 64)
+
+  var u bytes = ovid/io.AllocBytes(io, 32)
+  i = 0
+  while i < 32 {
+    store8(ptr(u) + i, point[i])
+    i = i + 1
+  }
+  store8(ptr(u) + 31, u[31] & 127)
+
+  var x0 i64 = ovid/io.Alloc(io, 128)
+  var a i64 = ovid/io.Alloc(io, 128)
+  var b i64 = ovid/io.Alloc(io, 128)
+  var c i64 = ovid/io.Alloc(io, 128)
+  var d i64 = ovid/io.Alloc(io, 128)
+  var e i64 = ovid/io.Alloc(io, 128)
+  var f i64 = ovid/io.Alloc(io, 128)
+  var a24 i64 = ovid/io.Alloc(io, 128)
+
+  gfUnpack(x0, u)
+  store64(a, 1)
+  gfUnpack(b, u)
+  store64(d, 1)
+  // 121665 = (1 << 16) + 56129
+  store64(a24, 56129)
+  store64(a24 + 8, 1)
+
+  var bit i64 = 254
+  while bit >= 0 {
+    var r i64 = (z[bit >> 3] >> (bit & 7)) & 1
+    gfSwap(a, b, r)
+    gfSwap(c, d, r)
+    gfAdd(e, a, c)
+    gfSub(a, a, c)
+    gfAdd(c, b, d)
+    gfSub(b, b, d)
+    gfSqr(io, d, e)
+    gfSqr(io, f, a)
+    gfMul(io, a, c, a)
+    gfMul(io, c, b, e)
+    gfAdd(e, a, c)
+    gfSub(a, a, c)
+    gfSqr(io, b, a)
+    gfSub(c, d, f)
+    gfMul(io, a, c, a24)
+    gfAdd(a, a, d)
+    gfMul(io, c, c, a)
+    gfMul(io, a, d, f)
+    gfMul(io, d, b, x0)
+    gfSqr(io, b, e)
+    gfSwap(a, b, r)
+    gfSwap(c, d, r)
+    bit = bit - 1
+  }
+
+  var cinv i64 = ovid/io.Alloc(io, 128)
+  var res i64 = ovid/io.Alloc(io, 128)
+  gfInv(io, cinv, c)
+  gfMul(io, res, a, cinv)
+
+  var out bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, out, res)
+  var any i64 = 0
+  i = 0
+  while i < 32 {
+    any = any | out[i]
+    i = i + 1
+  }
+  if any == 0 {
+    return out[0:0], -1
+  }
+  return out, 0
+}
+
+// X25519Base computes X25519(scalar, basepoint=9).
+func X25519Base(io *ovid/io.Cap, scalar bytes) (bytes, i64) {
+  var base bytes = ovid/io.AllocBytes(io, 32)
+  store8(ptr(base), 9)
+  return X25519(io, scalar, base)
+}

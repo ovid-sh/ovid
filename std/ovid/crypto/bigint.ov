@@ -1,0 +1,392 @@
+package ovid/crypto
+
+import ovid/io
+
+// MontCtx holds precomputed Montgomery constants modulo an odd positive modulus N of k 64-bit limbs.
+type MontCtx struct {
+  n i64
+  r1 i64
+  r2 i64
+  t i64
+  tmp i64
+  n0inv i64
+  k i64
+}
+
+func bnLimbsAlloc(io *ovid/io.Cap, k i64) i64 {
+  return ovid/io.Alloc(io, k * 8)
+}
+
+func bnCopy(dst i64, src i64, k i64) i64 {
+  var i i64 = 0
+  while i < k {
+    store64(dst + (i * 8), load64(src + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+func bnZero(dst i64, k i64) i64 {
+  var i i64 = 0
+  while i < k {
+    store64(dst + (i * 8), 0)
+    i = i + 1
+  }
+  return 0
+}
+
+func bnIsZero(a i64, k i64) bool {
+  var i i64 = 0
+  while i < k {
+    if load64(a + (i * 8)) != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+func bnCmp(a i64, b i64, k i64) i64 {
+  var i i64 = k - 1
+  while i >= 0 {
+    var av i64 = load64(a + (i * 8))
+    var bv i64 = load64(b + (i * 8))
+    if av != bv {
+      if ult(av, bv) {
+        return -1
+      }
+      return 1
+    }
+    i = i - 1
+  }
+  return 0
+}
+
+// bnAddRaw sets dst = a + b across k limbs and returns final carry (0 or 1).
+func bnAddRaw(dst i64, a i64, b i64, k i64) i64 {
+  var c i64 = 0
+  var i i64 = 0
+  while i < k {
+    var av i64 = load64(a + (i * 8))
+    var bv i64 = load64(b + (i * 8))
+    var s1 i64 = wadd(av, bv)
+    var nc i64 = 0
+    if ult(s1, av) {
+      nc = 1
+    }
+    var s2 i64 = wadd(s1, c)
+    if ult(s2, s1) {
+      nc = nc + 1
+    }
+    store64(dst + (i * 8), s2)
+    c = nc
+    i = i + 1
+  }
+  return c
+}
+
+// bnSubRaw sets dst = a - b across k limbs and returns final borrow (0 or 1).
+func bnSubRaw(dst i64, a i64, b i64, k i64) i64 {
+  var br i64 = 0
+  var i i64 = 0
+  while i < k {
+    var av i64 = load64(a + (i * 8))
+    var bv i64 = load64(b + (i * 8))
+    var d1 i64 = wsub(av, bv)
+    var nb i64 = 0
+    if ult(av, bv) {
+      nb = 1
+    }
+    var d2 i64 = wsub(d1, br)
+    if ult(d1, br) {
+      nb = nb + 1
+    }
+    store64(dst + (i * 8), d2)
+    br = nb
+    i = i + 1
+  }
+  return br
+}
+
+// bnAddMod sets dst = (a + b) mod mod, assuming 0 <= a, b < mod.
+func bnAddMod(dst i64, a i64, b i64, mod i64, k i64) i64 {
+  var c i64 = bnAddRaw(dst, a, b, k)
+  if c != 0 || bnCmp(dst, mod, k) >= 0 {
+    bnSubRaw(dst, dst, mod, k)
+  }
+  return 0
+}
+
+// bnSubMod sets dst = (a - b) mod mod, assuming 0 <= a, b < mod.
+func bnSubMod(dst i64, a i64, b i64, mod i64, k i64) i64 {
+  var br i64 = bnSubRaw(dst, a, b, k)
+  if br != 0 {
+    bnAddRaw(dst, dst, mod, k)
+  }
+  return 0
+}
+
+// bnFromBE converts big-endian bytes (len <= k*8) into k little-endian 64-bit limbs.
+func bnFromBE(io *ovid/io.Cap, src bytes, k i64) i64 {
+  var a i64 = bnLimbsAlloc(io, k)
+  var n i64 = len(src)
+  var i i64 = 0
+  while i < n {
+    var b i64 = src[(n - 1) - i]
+    var limbIdx i64 = i >> 3
+    if limbIdx < k {
+      var shift i64 = (i & 7) * 8
+      store64(a + (limbIdx * 8), load64(a + (limbIdx * 8)) | (b << shift))
+    }
+    i = i + 1
+  }
+  return a
+}
+
+// bnToBE encodes k-limb integer a into a big-endian byte slice of length outLen.
+func bnToBE(io *ovid/io.Cap, a i64, outLen i64) bytes {
+  var out bytes = ovid/io.AllocBytes(io, outLen)
+  var i i64 = 0
+  while i < outLen {
+    var limbIdx i64 = i >> 3
+    var shift i64 = (i & 7) * 8
+    var v i64 = ushr(load64(a + (limbIdx * 8)), shift) & 255
+    store8((ptr(out) + outLen - 1) - i, v)
+    i = i + 1
+  }
+  return out
+}
+
+func bnHexVal(c i64) i64 {
+  if c >= 48 && c <= 57 {
+    return c - 48
+  }
+  if c >= 97 && c <= 102 {
+    return (c - 97) + 10
+  }
+  if c >= 65 && c <= 70 {
+    return (c - 65) + 10
+  }
+  return 0
+}
+
+func bnFromHex(io *ovid/io.Cap, hex bytes, k i64) i64 {
+  var n i64 = len(hex) / 2
+  var raw bytes = ovid/io.AllocBytes(io, n)
+  var i i64 = 0
+  while i < n {
+    var hi i64 = bnHexVal(hex[i * 2])
+    var lo i64 = bnHexVal(hex[(i * 2) + 1])
+    store8(ptr(raw) + i, (hi << 4) | lo)
+    i = i + 1
+  }
+  return bnFromBE(io, raw, k)
+}
+
+func bnShl1Mod(a i64, mod i64, k i64) i64 {
+  var c i64 = 0
+  var i i64 = 0
+  while i < k {
+    var v i64 = load64(a + (i * 8))
+    var nc i64 = ushr(v, 63) & 1
+    store64(a + (i * 8), (v << 1) | c)
+    c = nc
+    i = i + 1
+  }
+  if c != 0 || bnCmp(a, mod, k) >= 0 {
+    bnSubRaw(a, a, mod, k)
+  }
+  return 0
+}
+
+// montNew builds a Montgomery context for odd modulus modLimbs of k limbs (1 <= k <= 64).
+func montNew(io *ovid/io.Cap, modLimbs i64, k i64) (*MontCtx, i64) {
+  if k < 1 || k > 64 {
+    return 0 as *MontCtx, -1
+  }
+  var n0 i64 = load64(modLimbs)
+  if (n0 & 1) == 0 {
+    return 0 as *MontCtx, -1
+  }
+  // Reject modulus <= 1 (1 has no non-trivial range and breaks 1 < N invariants).
+  var isGt1 bool = load64(modLimbs) != 1
+  var i i64 = 1
+  while i < k {
+    if load64(modLimbs + (i * 8)) != 0 {
+      isGt1 = true
+    }
+    i = i + 1
+  }
+  if !isGt1 {
+    return 0 as *MontCtx, -1
+  }
+
+  // Compute inv = n0^{-1} mod 2^64 via Newton-Raphson, then n0inv = -inv mod 2^64.
+  var inv i64 = 1
+  i = 0
+  while i < 6 {
+    inv = wmul(inv, wsub(2, wmul(n0, inv)))
+    i = i + 1
+  }
+  var n0inv i64 = wsub(0, inv)
+
+  var nCopy i64 = bnLimbsAlloc(io, k)
+  bnCopy(nCopy, modLimbs, k)
+  var r1 i64 = bnLimbsAlloc(io, k)
+  var cur i64 = bnLimbsAlloc(io, k)
+  store64(cur, 1)
+  var steps i64 = k * 64
+  i = 0
+  while i < steps {
+    bnShl1Mod(cur, nCopy, k)
+    i = i + 1
+  }
+  bnCopy(r1, cur, k)
+  i = 0
+  while i < steps {
+    bnShl1Mod(cur, nCopy, k)
+    i = i + 1
+  }
+
+  var c *MontCtx = ovid/io.Alloc(io, sizeof(MontCtx)) as *MontCtx
+  c.n = nCopy
+  c.r1 = r1
+  c.r2 = cur
+  c.t = bnLimbsAlloc(io, k + 2)
+  c.tmp = bnLimbsAlloc(io, k)
+  c.n0inv = n0inv
+  c.k = k
+  return c, 0
+}
+
+// montMul sets dst = a * b * R^{-1} mod N. dst may alias a or b.
+func montMul(ctx *MontCtx, dst i64, a i64, b i64) i64 {
+  var k i64 = ctx.k
+  var n i64 = ctx.n
+  var t i64 = ctx.t
+  bnZero(t, k + 2)
+
+  var i i64 = 0
+  while i < k {
+    var ai i64 = load64(a + (i * 8))
+    var c i64 = 0
+    var j i64 = 0
+    while j < k {
+      var tj i64 = load64(t + (j * 8))
+      var bj i64 = load64(b + (j * 8))
+      var lo i64 = wmul(ai, bj)
+      var hi i64 = umulhi(ai, bj)
+      lo = wadd(lo, tj)
+      if ult(lo, tj) {
+        hi = wadd(hi, 1)
+      }
+      lo = wadd(lo, c)
+      if ult(lo, c) {
+        hi = wadd(hi, 1)
+      }
+      store64(t + (j * 8), lo)
+      c = hi
+      j = j + 1
+    }
+    var tk i64 = load64(t + (k * 8))
+    var s i64 = wadd(tk, c)
+    var c2 i64 = 0
+    if ult(s, tk) {
+      c2 = 1
+    }
+    store64(t + (k * 8), s)
+    store64(t + ((k + 1) * 8), c2)
+
+    var m i64 = wmul(load64(t), ctx.n0inv)
+    var t0 i64 = load64(t)
+    var n0 i64 = load64(n)
+    var lo0 i64 = wmul(m, n0)
+    var hi0 i64 = umulhi(m, n0)
+    lo0 = wadd(lo0, t0)
+    if ult(lo0, t0) {
+      hi0 = wadd(hi0, 1)
+    }
+    c = hi0
+
+    j = 1
+    while j < k {
+      var tjv i64 = load64(t + (j * 8))
+      var njv i64 = load64(n + (j * 8))
+      var lo1 i64 = wmul(m, njv)
+      var hi1 i64 = umulhi(m, njv)
+      lo1 = wadd(lo1, tjv)
+      if ult(lo1, tjv) {
+        hi1 = wadd(hi1, 1)
+      }
+      lo1 = wadd(lo1, c)
+      if ult(lo1, c) {
+        hi1 = wadd(hi1, 1)
+      }
+      store64(t + ((j - 1) * 8), lo1)
+      c = hi1
+      j = j + 1
+    }
+    var tk2 i64 = load64(t + (k * 8))
+    var s2 i64 = wadd(tk2, c)
+    var c3 i64 = 0
+    if ult(s2, tk2) {
+      c3 = 1
+    }
+    store64(t + ((k - 1) * 8), s2)
+    store64(t + (k * 8), wadd(load64(t + ((k + 1) * 8)), c3))
+    store64(t + ((k + 1) * 8), 0)
+    i = i + 1
+  }
+
+  if load64(t + (k * 8)) != 0 || bnCmp(t, n, k) >= 0 {
+    bnSubRaw(dst, t, n, k)
+  } else {
+    bnCopy(dst, t, k)
+  }
+  return 0
+}
+
+func montTo(ctx *MontCtx, dst i64, a i64) i64 {
+  return montMul(ctx, dst, a, ctx.r2)
+}
+
+func montFrom(ctx *MontCtx, dst i64, a i64) i64 {
+  var k i64 = ctx.k
+  bnZero(ctx.tmp, k)
+  store64(ctx.tmp, 1)
+  return montMul(ctx, dst, a, ctx.tmp)
+}
+
+// montExp computes dst = base^exp mod N in Montgomery form (base must already be in Montgomery form).
+// expBytes is big-endian unsigned integer bytes. dst may alias base.
+func montExp(io *ovid/io.Cap, ctx *MontCtx, dst i64, base i64, expBytes bytes) i64 {
+  var k i64 = ctx.k
+  var bCopy i64 = bnLimbsAlloc(io, k)
+  var acc i64 = bnLimbsAlloc(io, k)
+  bnCopy(bCopy, base, k)
+  bnCopy(acc, ctx.r1, k)
+
+  var n i64 = len(expBytes)
+  var started bool = false
+  var bi i64 = 0
+  while bi < n {
+    var bv i64 = expBytes[bi]
+    var sh i64 = 7
+    while sh >= 0 {
+      var bit i64 = (bv >> sh) & 1
+      if started {
+        montMul(ctx, acc, acc, acc)
+        if bit != 0 {
+          montMul(ctx, acc, acc, bCopy)
+        }
+      } else if bit != 0 {
+        bnCopy(acc, bCopy, k)
+        started = true
+      }
+      sh = sh - 1
+    }
+    bi = bi + 1
+  }
+  bnCopy(dst, acc, k)
+  return 0
+}
