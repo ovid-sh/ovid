@@ -1,0 +1,112 @@
+package ovid/http
+
+import ovid/io
+import ovid/mem
+
+// findHeadEnd returns the byte index right after "\r\n\r\n", or -1.
+func findHeadEnd(b bytes) i64 {
+  var n i64 = len(b)
+  var i i64 = 0
+  while i + 3 < n {
+    if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+      return i + 4
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+// ReadConn reads one bounded HTTP request from TCP connection c within timeoutMs.
+// Returns nil when c closes cleanly before any byte arrives; otherwise returns
+// a *Request whose Err() is 0 on valid framing or ERR_SYNTAX/ERR_TOO_LARGE/ERR_TIMEOUT/ERR_IO.
+func ReadConn(io *ovid/io.Cap, c *ovid/io.Conn, timeoutMs i64) *Request {
+  var r *Request = ovid/io.Alloc(io, sizeof(Request)) as *Request
+  if timeoutMs <= 0 {
+    r.err = ERR_TIMEOUT
+    return r
+  }
+  var deadline i64 = ovid/io.MonotonicMs(io) + timeoutMs
+  var rb *ovid/mem.Buf = ovid/mem.New(io, 2048)
+  var scratch bytes = ovid/io.AllocBytes(io, 4096)
+  var headLen i64 = -1
+  while headLen < 0 {
+    if rb.len > MAX_REQUEST {
+      r.err = ERR_TOO_LARGE
+      return r
+    }
+    var rem i64 = deadline - ovid/io.MonotonicMs(io)
+    if rem <= 0 {
+      r.err = ERR_TIMEOUT
+      return r
+    }
+    var want i64 = (MAX_REQUEST + 1) - rb.len
+    if want > len(scratch) {
+      want = len(scratch)
+    }
+    var rn i64, re i64 = ovid/io.ConnRead(io, c, scratch[0:want], rem)
+    if re != 0 {
+      if re == ovid/io.E_TIMEDOUT {
+        r.err = ERR_TIMEOUT
+      } else {
+        r.err = ERR_IO
+      }
+      return r
+    }
+    if rn == 0 {
+      if rb.len == 0 {
+        return 0 as *Request
+      }
+      r.err = ERR_SYNTAX
+      return r
+    }
+    ovid/mem.WBytes(io, rb, scratch[0:rn])
+    headLen = findHeadEnd(ovid/mem.Bytes(rb))
+  }
+  var bl i64 = bodyLen(ovid/mem.Bytes(rb)[0:headLen])
+  if bl == -2 || headLen + bl > MAX_REQUEST {
+    r.err = ERR_TOO_LARGE
+    return r
+  }
+  if bl < 0 {
+    r.err = ERR_SYNTAX
+    return r
+  }
+  var total i64 = headLen + bl
+  while rb.len < total {
+    var rem2 i64 = deadline - ovid/io.MonotonicMs(io)
+    if rem2 <= 0 {
+      r.err = ERR_TIMEOUT
+      return r
+    }
+    var want2 i64 = total - rb.len
+    if want2 > len(scratch) {
+      want2 = len(scratch)
+    }
+    var rn2 i64, re2 i64 = ovid/io.ConnRead(io, c, scratch[0:want2], rem2)
+    if re2 != 0 {
+      if re2 == ovid/io.E_TIMEDOUT {
+        r.err = ERR_TIMEOUT
+      } else {
+        r.err = ERR_IO
+      }
+      return r
+    }
+    if rn2 == 0 {
+      r.err = ERR_SYNTAX
+      return r
+    }
+    ovid/mem.WBytes(io, rb, scratch[0:rn2])
+  }
+  Parse(r, ovid/mem.Bytes(rb)[0:total])
+  return r
+}
+
+// WriteConn formats req/res and writes the HTTP response to TCP connection c within timeoutMs.
+func WriteConn(io *ovid/io.Cap, c *ovid/io.Conn, req *Request, res *Response, result i64, timeoutMs i64) i64 {
+  var b *ovid/mem.Buf = Format(io, req, res, result)
+  var _, we i64 = ovid/io.ConnWrite(io, c, ovid/mem.Bytes(b), timeoutMs)
+  if we != 0 {
+    return 1
+  }
+  return 0
+}

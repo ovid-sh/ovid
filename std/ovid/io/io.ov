@@ -83,6 +83,11 @@ const SYS_SOCKET i64 = 41
 const SYS_CONNECT i64 = 42
 const SYS_GETSOCKOPT i64 = 55
 const SYS_CLOCK_GETTIME i64 = 228
+const SYS_BIND i64 = 49
+const SYS_LISTEN i64 = 50
+const SYS_GETSOCKNAME i64 = 51
+const SYS_SETSOCKOPT i64 = 54
+const SYS_ACCEPT4 i64 = 288
 const F_SETLK i64 = 6
 const F_SETLKW i64 = 7
 
@@ -93,6 +98,7 @@ const SOCK_DGRAM i64 = 2
 const SOCK_NONBLOCK i64 = 2048
 const SOCK_CLOEXEC i64 = 524288
 const SOL_SOCKET i64 = 1
+const SO_REUSEADDR i64 = 2
 const SO_ERROR i64 = 4
 const POLLIN i64 = 1
 const POLLOUT i64 = 4
@@ -1748,4 +1754,105 @@ func ResolveIPv4(io *Cap, host bytes, timeoutMs i64) (i64, i64) {
     pos = nextLine + 1
   }
   return 0, lastErr
+}
+
+// Listener is an open non-blocking TCP listening socket (opaque outside ovid/io).
+type Listener struct {
+  fd i64
+  port i64
+}
+
+// ListenTCP4 opens a non-blocking SO_REUSEADDR TCP listener bound to ip:port.
+// When port == 0, an ephemeral port is assigned and returned by ListenerPort.
+func ListenTCP4(io *Cap, ip i64, port i64, backlog i64) (*Listener, i64) {
+  if port < 0 || port > 65535 || backlog < 1 || backlog > 4096 {
+    return 0 as *Listener, E_INVAL
+  }
+  var fd i64 = syscall(SYS_SOCKET, AF_INET, (SOCK_STREAM | SOCK_NONBLOCK) | SOCK_CLOEXEC, 0, 0, 0, 0)
+  if fd < 0 {
+    return 0 as *Listener, Code(fd)
+  }
+  var opt i64 = Alloc(io, 8)
+  store32(opt, 1)
+  var se i64 = syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET, SO_REUSEADDR, opt, 4, 0)
+  if se < 0 {
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    return 0 as *Listener, Code(se)
+  }
+  var sa i64 = Alloc(io, 16)
+  store16(sa, AF_INET)
+  store16(sa + 2, bswap16(port))
+  store32(sa + 4, bswap32(ip))
+  store64(sa + 8, 0)
+  var be i64 = syscall(SYS_BIND, fd, sa, 16, 0, 0, 0)
+  if be < 0 {
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    return 0 as *Listener, Code(be)
+  }
+  var le i64 = syscall(SYS_LISTEN, fd, backlog, 0, 0, 0, 0)
+  if le < 0 {
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    return 0 as *Listener, Code(le)
+  }
+  var lp i64 = Alloc(io, 8)
+  store32(lp, 16)
+  var ge i64 = syscall(SYS_GETSOCKNAME, fd, sa, lp, 0, 0, 0)
+  if ge < 0 {
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    return 0 as *Listener, Code(ge)
+  }
+  var bound i64 = bswap16(load16(sa + 2)) & 65535
+  var l *Listener = Alloc(io, sizeof(Listener)) as *Listener
+  l.fd = fd
+  l.port = bound
+  return l, 0
+}
+
+// ListenerPort returns the TCP port l is bound to.
+// @requires l != 0 as *Listener
+func ListenerPort(l *Listener) i64 {
+  return l.port
+}
+
+// AcceptTCP4 waits up to timeoutMs for an incoming connection on l.
+func AcceptTCP4(io *Cap, l *Listener, timeoutMs i64) (*Conn, i64) {
+  if l == 0 as *Listener || l.fd < 0 {
+    return 0 as *Conn, E_BADF
+  }
+  if timeoutMs <= 0 {
+    return 0 as *Conn, E_TIMEDOUT
+  }
+  var deadline i64 = MonotonicMs(io) + timeoutMs
+  while true {
+    var r i64 = syscall(SYS_ACCEPT4, l.fd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC, 0, 0)
+    if r >= 0 {
+      var c *Conn = Alloc(io, sizeof(Conn)) as *Conn
+      c.fd = r
+      return c, 0
+    }
+    var e i64 = Code(r)
+    if e == E_AGAIN {
+      var rem i64 = deadline - MonotonicMs(io)
+      if rem <= 0 {
+        return 0 as *Conn, E_TIMEDOUT
+      }
+      var pe i64 = pollOne(io, l.fd, POLLIN, rem)
+      if pe != 0 {
+        return 0 as *Conn, pe
+      }
+    } else if e != E_INTR {
+      return 0 as *Conn, e
+    }
+  }
+  return 0 as *Conn, E_IO
+}
+
+// ListenerClose closes l and marks its descriptor invalid.
+func ListenerClose(l *Listener) i64 {
+  if l == 0 as *Listener || l.fd < 0 {
+    return 0
+  }
+  var fd i64 = l.fd
+  l.fd = -1
+  return Code(syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0))
 }
