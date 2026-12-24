@@ -354,6 +354,13 @@ ovid verify [--pkg P] [--func F] [--timeout MS|D] [--jobs N] [--no-cache] [--z3 
   refuted ones carry a counterexample), ending in
   {"fact":"summary","ok",proved,refuted,unknown,skipped,revision,ms}. Exit
   0 when refuted == 0 and unknown == 0, else 1.
+ovid fetch [--pin] [--verify] [--offline]
+  Fetches each fetch entry in ovid.mod into .ovid/cache/<sha256>.ov.
+  --pin appends missing sha256:<hex> pins to ovid.mod under the module
+  lock; --verify requires every fetch entry to be pinned and match its
+  hash; --offline reads only from .ovid/cache. One {"fact":"fetch",pkg,url,
+  sha256,pinned,cached,bytes} per entry, then {"fact":"summary",ok,total,
+  fetched,cached,pinned,pinned_written}. Exit 0 on ok, 1 on failure.
 ovid outline [--pkg P] [--all] [--uses] [--ids] [--json] [--offset N] [--limit N]
   Packages: "path  funcs=N types=N consts=N  imports ...  files", one a
   line. --pkg P: the file's path, then "  line  sig" per decl (a struct as

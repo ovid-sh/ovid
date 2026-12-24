@@ -83,13 +83,46 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-func fetchPackage(root string, spec FetchSpec) ([]byte, error) {
-	var cachePath string
-	if spec.SHA256 != "" {
-		cachePath = filepath.Join(root, ".ovid", "cache", spec.SHA256+".ov")
-		if cached, err := os.ReadFile(cachePath); err == nil && sha256Hex(cached) == spec.SHA256 {
-			return cached, nil
+// ParseFetches reads <root>/ovid.mod and returns all declared fetch entries in order.
+func ParseFetches(root string) ([]FetchSpec, []byte, error) {
+	modSrc, err := os.ReadFile(filepath.Join(root, "ovid.mod"))
+	if err != nil {
+		return nil, nil, err
+	}
+	var specs []FetchSpec
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(string(modSrc), "\n") {
+		f := strings.Fields(ln)
+		if len(f) == 0 || strings.HasPrefix(f[0], "//") || f[0] != "fetch" {
+			continue
 		}
+		spec, perr := parseFetchLine(f)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		if seen[spec.Pkg] {
+			return nil, nil, fmt.Errorf("ovid.mod: duplicate fetch for %s", spec.Pkg)
+		}
+		if shipped(spec.Pkg) {
+			return nil, nil, fmt.Errorf("ovid.mod: cannot fetch shipped package %s", spec.Pkg)
+		}
+		seen[spec.Pkg] = true
+		specs = append(specs, spec)
+	}
+	return specs, modSrc, nil
+}
+
+// ResolveFetch loads spec from .ovid/cache (when pinned) or fetches it over HTTP,
+// verifying checksums and populating .ovid/cache/<sha256>.ov when not offline.
+func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha string, fromCache bool, err error) {
+	if spec.SHA256 != "" {
+		cachePath := filepath.Join(root, ".ovid", "cache", spec.SHA256+".ov")
+		if cached, rerr := os.ReadFile(cachePath); rerr == nil && sha256Hex(cached) == spec.SHA256 {
+			return cached, spec.SHA256, true, nil
+		}
+	}
+	if offline {
+		return nil, "", false, fmt.Errorf("fetch %s: not found in offline cache", spec.Pkg)
 	}
 	client := &http.Client{
 		Timeout: fetchTimeout,
@@ -99,27 +132,65 @@ func fetchPackage(root string, spec FetchSpec) ([]byte, error) {
 	}
 	resp, err := client.Get(spec.URL)
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s (%s): %w", spec.Pkg, spec.URL, err)
+		return nil, "", false, fmt.Errorf("fetch %s (%s): %w", spec.Pkg, spec.URL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch %s (%s): HTTP %d", spec.Pkg, spec.URL, resp.StatusCode)
+		return nil, "", false, fmt.Errorf("fetch %s (%s): HTTP %d", spec.Pkg, spec.URL, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, fetchMaxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s (%s): %w", spec.Pkg, spec.URL, err)
+		return nil, "", false, fmt.Errorf("fetch %s (%s): %w", spec.Pkg, spec.URL, err)
 	}
 	if len(body) > fetchMaxBytes {
-		return nil, fmt.Errorf("fetch %s (%s): response exceeds %d bytes", spec.Pkg, spec.URL, fetchMaxBytes)
+		return nil, "", false, fmt.Errorf("fetch %s (%s): response exceeds %d bytes", spec.Pkg, spec.URL, fetchMaxBytes)
 	}
-	if spec.SHA256 != "" {
-		got := sha256Hex(body)
-		if got != spec.SHA256 {
-			return nil, fmt.Errorf("fetch %s (%s): checksum mismatch: got %s, want %s", spec.Pkg, spec.URL, got, spec.SHA256)
+	got := sha256Hex(body)
+	if spec.SHA256 != "" && got != spec.SHA256 {
+		return nil, "", false, fmt.Errorf("fetch %s (%s): checksum mismatch: got %s, want %s", spec.Pkg, spec.URL, got, spec.SHA256)
+	}
+	writeCacheAtomic(filepath.Join(root, ".ovid", "cache", got+".ov"), body)
+	return body, got, false, nil
+}
+
+// PinModFetches returns modSrc with sha256:<hex> appended to unpinned fetch lines
+// whose package appears in hashes, preserving comments and line endings.
+func PinModFetches(modSrc []byte, hashes map[string]string) ([]byte, int) {
+	lines := strings.SplitAfter(string(modSrc), "\n")
+	var out strings.Builder
+	pinned := 0
+	for _, raw := range lines {
+		nl := ""
+		line := raw
+		if strings.HasSuffix(line, "\n") {
+			nl = "\n"
+			line = strings.TrimSuffix(line, "\n")
 		}
-		writeCacheAtomic(cachePath, body)
+		cr := ""
+		if strings.HasSuffix(line, "\r") {
+			cr = "\r"
+			line = strings.TrimSuffix(line, "\r")
+		}
+		f := strings.Fields(line)
+		if len(f) == 3 && f[0] == "fetch" {
+			if sha, ok := hashes[f[1]]; ok && sha != "" {
+				out.WriteString(strings.TrimRight(line, " \t"))
+				out.WriteString(" sha256:")
+				out.WriteString(sha)
+				out.WriteString(cr)
+				out.WriteString(nl)
+				pinned++
+				continue
+			}
+		}
+		out.WriteString(raw)
 	}
-	return body, nil
+	return []byte(out.String()), pinned
+}
+
+func fetchPackage(root string, spec FetchSpec) ([]byte, error) {
+	data, _, _, err := ResolveFetch(root, spec, false)
+	return data, err
 }
 
 func writeCacheAtomic(cachePath string, data []byte) {

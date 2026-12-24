@@ -63,6 +63,7 @@ successful `show` prints a header and the source with no JSON line, and
 | `ovid run --json [--timeout 5s] [--max-output N]` | run with the output captured: one last line with `exit` or `signal`, `stdout`, `stderr`, and `truncated` |
 | `ovid test [--run substr] [--list]` | each `TestX(io *ovid/io.Cap) i64` in its own process; 0 passes; a failure names the `return` that produced it, a crash its signal (on Linux, the statement and call stack) |
 | `ovid verify [--pkg P] [--func F] [--std]` | deductive formal verification (VCGen + Z3) of signed `i64` overflow, div-by-zero, bounds, and `// @requires`/`@ensures`/`@invariant`/`@assert` specs |
+| `ovid fetch [--pin] [--verify] [--offline]` | resolve `fetch` packages in `ovid.mod` into `.ovid/cache/<sha256>.ov`, optionally pinning hashes (`--pin`), requiring pins (`--verify`), or running offline (`--offline`) |
 | `ovid outline [--pkg P] [--ids]` | packages, or a package's decls one line each: line and signature (a struct by its field count), with id and hash after `--ids` |
 | `ovid show <id\|name>... [--ids] [--exprs]` | source of a node (a decl with its doc comment) under a header with its id and hash; `--ids` tags each statement line with its id; a statement's expressions are listed with ids and hashes |
 | `ovid refs <id\|name>` | every use the checker resolves to a func, type, field, const, param, or local, grouped by the decl it is in (`--name` picks one of the two locals a two-result `var` declares) |
@@ -212,5 +213,5 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-No TLS/HTTPS, no package server (`ovid.mod` `fetch` resolves remote `http://`
-packages). See `COMMITMENTS.md`.
+No TLS/HTTPS (`examples/pkgserver` serves `http://` packages and `ovid.mod`
+`fetch` resolves them). See `COMMITMENTS.md`.

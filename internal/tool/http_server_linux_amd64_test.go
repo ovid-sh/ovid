@@ -259,3 +259,129 @@ func main(io *ovid/io.Cap) i64 {
 		}
 	})
 }
+
+func TestExamplesPkgServer(t *testing.T) {
+	needExec(t)
+
+	self := filepath.Join(t.TempDir(), "ovid-self")
+	var sb bytes.Buffer
+	if code := Build("../../prog", self, &sb); code != ExitOK {
+		t.Fatalf("Build self-hosted compiler exit=%d:\n%s", code, sb.String())
+	}
+
+	goSrvBin := filepath.Join(t.TempDir(), "pkgserver-go")
+	var gb bytes.Buffer
+	if code := Build("../../examples/pkgserver", goSrvBin, &gb); code != ExitOK {
+		t.Fatalf("Go Build examples/pkgserver exit=%d:\n%s", code, gb.String())
+	}
+	selfSrvBin := filepath.Join(t.TempDir(), "pkgserver-self")
+	if out, err := exec.Command(self, "build", "../../examples/pkgserver", "-o", selfSrvBin, "--std", "../../std").CombinedOutput(); err != nil {
+		t.Fatalf("self build examples/pkgserver failed: %v\n%s", err, out)
+	}
+	goSrvBytes, _ := os.ReadFile(goSrvBin)
+	selfSrvBytes, _ := os.ReadFile(selfSrvBin)
+	if !bytes.Equal(goSrvBytes, selfSrvBytes) {
+		t.Fatalf("examples/pkgserver Go (%d) vs self (%d) binary mismatch", len(goSrvBytes), len(selfSrvBytes))
+	}
+
+	pkgRoot := t.TempDir()
+	calcSrc := "package ext/calc\n\nfunc Add10(x i64) i64 {\n  return x + 10\n}\n"
+	os.MkdirAll(filepath.Join(pkgRoot, "ext"), 0o755)
+	os.WriteFile(filepath.Join(pkgRoot, "ext", "calc.ov"), []byte(calcSrc), 0o644)
+	os.WriteFile(filepath.Join(pkgRoot, "ovid.mod"), []byte("module secret\n"), 0o644)
+	os.MkdirAll(filepath.Join(pkgRoot, ".ovid"), 0o755)
+	os.WriteFile(filepath.Join(pkgRoot, ".ovid", "secret.ov"), []byte("secret"), 0o644)
+
+	cmd := exec.Command(selfSrvBin, pkgRoot, "0")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start examples/pkgserver: %v", err)
+	}
+	stopSrv := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}
+	t.Cleanup(stopSrv)
+
+	addrCh := make(chan string, 1)
+	go func() {
+		r := bufio.NewReader(stdout)
+		ln, rerr := r.ReadString('\n')
+		if rerr == nil && strings.HasPrefix(ln, "LISTENING ") {
+			addrCh <- strings.TrimSpace(strings.TrimPrefix(ln, "LISTENING "))
+			return
+		}
+		addrCh <- ""
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for LISTENING; stderr=%q", stderr.String())
+	}
+	if addr == "" {
+		t.Fatalf("invalid LISTENING line; stderr=%q", stderr.String())
+	}
+	baseURL := "http://" + addr
+
+	hc := &http.Client{Timeout: 3 * time.Second}
+	for _, tc := range []struct {
+		method, path string
+		wantStatus   int
+	}{
+		{"GET", "/../ovid.mod", 404},
+		{"GET", "/.ovid/secret.ov", 404},
+		{"POST", "/ext/calc.ov", 405},
+	} {
+		req, _ := http.NewRequest(tc.method, baseURL+tc.path, nil)
+		resp, rerr := hc.Do(req)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s %s: status=%d, want %d", tc.method, tc.path, resp.StatusCode, tc.wantStatus)
+		}
+	}
+
+	consumerDir := mkmod(t, map[string]string{
+		"ovid.mod": fmt.Sprintf("module app\nentry app\nfetch ext/calc %s/ext/calc.ov\n", baseURL),
+		"app/main.ov": `package app
+import ovid/io
+import ext/calc
+
+func main(io *ovid/io.Cap) i64 {
+  if ovid/io.Argc(io) < 1 || ext/calc.Add10(32) != 42 {
+    return 1
+  }
+  return 0
+}
+`,
+	})
+	var fout bytes.Buffer
+	if code := Fetch(consumerDir, FetchOpts{Pin: true}, &fout); code != ExitOK {
+		t.Fatalf("Fetch --pin failed (%d):\n%s", code, fout.String())
+	}
+	stopSrv()
+
+	fout.Reset()
+	if code := Fetch(consumerDir, FetchOpts{Verify: true, Offline: true}, &fout); code != ExitOK {
+		t.Fatalf("Fetch --verify --offline failed (%d):\n%s", code, fout.String())
+	}
+
+	appBin := filepath.Join(t.TempDir(), "consumer")
+	if out, berr := exec.Command(self, "build", consumerDir, "-o", appBin, "--std", "../../std").CombinedOutput(); berr != nil {
+		t.Fatalf("offline self-hosted build failed: %v\n%s", berr, out)
+	}
+	if rout, rerr := exec.Command(appBin).CombinedOutput(); rerr != nil {
+		t.Fatalf("running consumer failed: %v\n%s", rerr, rout)
+	}
+}

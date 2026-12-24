@@ -234,6 +234,9 @@ func main() {
 			o.Jobs = parseJobs(cmd, "--jobs", v)
 		}
 		os.Exit(tool.Verify(dirArg(a, 0), o, w))
+	case "fetch":
+		a := parse(cmd, argv, []string{"C"}, []string{"pin", "verify", "offline"})
+		os.Exit(tool.Fetch(dirArg(a, 0), tool.FetchOpts{Pin: a.bools["pin"], Verify: a.bools["verify"], Offline: a.bools["offline"]}, w))
 	case "dump":
 		a := parse(cmd, argv, []string{"C", "pkg", "o"}, nil)
 		os.Exit(tool.Dump(dirArg(a, 0), a.vals["pkg"], a.vals["o"], w))
@@ -326,7 +329,7 @@ func main() {
 		}
 		os.Exit(tool.EditOne(dirArg(a, 1<<30), op, from, eo, w))
 	default:
-		usageErr("", "unknown command "+cmd+"; commands: init check build run test verify outline show refs grep edit replace insert append delete rename move dump version help")
+		usageErr("", "unknown command "+cmd+"; commands: init check build run test verify fetch outline show refs grep edit replace insert append delete rename move dump version help")
 	}
 }
 

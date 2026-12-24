@@ -1,0 +1,150 @@
+package pkgserver
+
+import ovid/io
+import ovid/http
+import ovid/mem
+
+func parsePort(s bytes) i64 {
+  if len(s) <= 0 || len(s) > 5 {
+    return -1
+  }
+  var p i64 = 0
+  var i i64 = 0
+  while i < len(s) {
+    var c i64 = s[i]
+    if c < 48 || c > 57 {
+      return -1
+    }
+    p = (p * 10) + (c - 48)
+    i = i + 1
+  }
+  if p < 0 || p > 65535 {
+    return -1
+  }
+  return p
+}
+
+func isPathChar(c i64) bool {
+  if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    return true
+  }
+  return c == 95 || c == 45 || c == 46
+}
+
+// SafePkgPath rejects traversal, hidden/dot segments, backslashes, and non-.ov requests.
+func SafePkgPath(p bytes) bool {
+  var n i64 = len(p)
+  if n < 5 || p[0] != 47 {
+    return false
+  }
+  if p[n - 3] != 46 || p[n - 2] != 111 || p[n - 1] != 118 {
+    return false
+  }
+  var segStart bool = true
+  var i i64 = 1
+  while i < n {
+    var c i64 = p[i]
+    if c == 47 {
+      if segStart {
+        return false
+      }
+      segStart = true
+    } else {
+      if c < 33 || c == 127 || c == 92 {
+        return false
+      }
+      if segStart && c == 46 {
+        return false
+      }
+      if !isPathChar(c) {
+        return false
+      }
+      segStart = false
+    }
+    i = i + 1
+  }
+  return !segStart
+}
+
+func joinPath(io *ovid/io.Cap, root bytes, path bytes) bytes {
+  var rn i64 = len(root)
+  while rn > 1 && root[rn - 1] == 47 {
+    rn = rn - 1
+  }
+  var b *ovid/mem.Buf = ovid/mem.New(io, (rn + len(path)) + 2)
+  ovid/mem.WBytes(io, b, root[0:rn])
+  ovid/mem.WBytes(io, b, path)
+  return ovid/mem.Bytes(b)
+}
+
+func handle(io *ovid/io.Cap, root bytes, req *ovid/http.Request, res *ovid/http.Response) i64 {
+  if !ovid/http.MethodIs(req, "GET") {
+    ovid/http.SetStatus(res, 405)
+    ovid/http.Write(io, res, "method not allowed")
+    return 0
+  }
+  var path bytes = ovid/http.Path(req)
+  if !SafePkgPath(path) {
+    ovid/http.SetStatus(res, 404)
+    ovid/http.Write(io, res, "not found")
+    return 0
+  }
+  var full bytes = joinPath(io, root, path)
+  var data bytes, re i64 = ovid/io.ReadFile(io, full)
+  if re != 0 {
+    ovid/http.SetStatus(res, 404)
+    ovid/http.Write(io, res, "not found")
+    return 0
+  }
+  ovid/http.SetHeader(io, res, "Content-Type", "text/plain")
+  ovid/http.Write(io, res, data)
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  if ovid/io.Argc(io) < 2 {
+    ovid/io.Eprint(io, "usage: pkgserver <root-dir> [port]\n")
+    return 64
+  }
+  var root bytes = ovid/io.Arg(io, 1)
+  var port i64 = 8080
+  if ovid/io.Argc(io) >= 3 {
+    port = parsePort(ovid/io.Arg(io, 2))
+    if port < 0 {
+      ovid/io.Eprint(io, "pkgserver: invalid port\n")
+      return 64
+    }
+  }
+  var l *ovid/io.Listener, le i64 = ovid/io.ListenTCP4(io, ovid/io.IPv4(127, 0, 0, 1), port, 64)
+  if le != 0 {
+    ovid/io.Eprint(io, "pkgserver: listen failed\n")
+    return 1
+  }
+  var bound i64 = ovid/io.ListenerPort(l)
+  var lb *ovid/mem.Buf = ovid/mem.New(io, 48)
+  var d i64 = ovid/io.Alloc(io, 32)
+  ovid/mem.WBytes(io, lb, "LISTENING 127.0.0.1:")
+  ovid/mem.WBytes(io, lb, bytes(d, ovid/mem.FormatI64(d, bound)))
+  ovid/mem.WBytes(io, lb, "\n")
+  ovid/io.Print(io, ovid/mem.Bytes(lb))
+
+  var m *ovid/io.HeapMark = ovid/io.MarkHeap(io)
+  while true {
+    var conn *ovid/io.Conn, ce i64 = ovid/io.AcceptTCP4(io, l, 30000)
+    if ce == 0 {
+      var req *ovid/http.Request = ovid/http.ReadConn(io, conn, 5000)
+      if req != 0 as *ovid/http.Request {
+        var res *ovid/http.Response = ovid/http.NewResponse(io)
+        var rc i64 = 0
+        if ovid/http.Err(req) == 0 {
+          rc = handle(io, root, req, res)
+        }
+        ovid/http.WriteConn(io, conn, req, res, rc, 5000)
+      }
+      ovid/io.ConnClose(conn)
+    }
+    ovid/io.ResetHeap(io, m)
+  }
+  ovid/io.ListenerClose(l)
+  return 0
+}

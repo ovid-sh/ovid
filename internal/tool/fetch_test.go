@@ -180,3 +180,79 @@ func F() i64 { return 1 }
 		}
 	})
 }
+
+func TestFetchCommand(t *testing.T) {
+	mathSrc := "package ext/math\n\nfunc One() i64 { return 1 }\n"
+	mathSum := shaHexString(mathSrc)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/math.ov" {
+			w.Write([]byte(mathSrc))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	mod := fmt.Sprintf("// keep comment\nmodule app\nentry app\nfetch ext/math %s/math.ov\n", srv.URL)
+	dir := mkmod(t, map[string]string{
+		"ovid.mod":    mod,
+		"app/main.ov": "package app\nimport ovid/io\nimport ext/math\nfunc main(io *ovid/io.Cap) i64 { if ovid/io.Argc(io) < 1 { return 1 }\n return ext/math.One() - 1 }\n",
+	})
+
+	// --offline on empty cache fails cleanly.
+	var out bytes.Buffer
+	if code := Fetch(dir, FetchOpts{Offline: true}, &out); code != ExitFail || !strings.Contains(out.String(), `"code":"fetch"`) {
+		t.Fatalf("expected offline fail on cold cache, got %d:\n%s", code, out.String())
+	}
+
+	// --pin + --verify together is usage error.
+	out.Reset()
+	if code := Fetch(dir, FetchOpts{Pin: true, Verify: true}, &out); code != ExitUsage {
+		t.Fatalf("expected ExitUsage, got %d:\n%s", code, out.String())
+	}
+
+	// --verify on unpinned ovid.mod fails with unpinned.
+	out.Reset()
+	if code := Fetch(dir, FetchOpts{Verify: true}, &out); code != ExitFail || !strings.Contains(out.String(), `"code":"unpinned"`) {
+		t.Fatalf("expected unpinned error, got %d:\n%s", code, out.String())
+	}
+
+	// Plain Fetch warms cache; still unpinned until --pin.
+	out.Reset()
+	if code := Fetch(dir, FetchOpts{}, &out); code != ExitOK {
+		t.Fatalf("warm Fetch failed (%d):\n%s", code, out.String())
+	}
+	if sum := last(t, out.String()); sum["ok"] != true || sum["fetched"] != float64(1) || sum["pinned"] != float64(0) {
+		t.Fatalf("unexpected warm summary: %v", sum)
+	}
+
+	// --pin writes sha256: to ovid.mod while preserving comments.
+	out.Reset()
+	if code := Fetch(dir, FetchOpts{Pin: true}, &out); code != ExitOK {
+		t.Fatalf("pin Fetch failed (%d):\n%s", code, out.String())
+	}
+	if sum := last(t, out.String()); sum["ok"] != true || sum["pinned"] != float64(1) || sum["pinned_written"] != float64(1) {
+		t.Fatalf("unexpected pin summary: %v", sum)
+	}
+	pinnedMod, _ := os.ReadFile(filepath.Join(dir, "ovid.mod"))
+	if !strings.Contains(string(pinnedMod), "// keep comment") || !strings.Contains(string(pinnedMod), "sha256:"+mathSum) {
+		t.Fatalf("unexpected pinned ovid.mod:\n%s", pinnedMod)
+	}
+
+	// Close HTTP server and run --verify --offline strictly from cache.
+	srv.Close()
+	out.Reset()
+	if code := Fetch(dir, FetchOpts{Verify: true, Offline: true}, &out); code != ExitOK {
+		t.Fatalf("verify offline failed (%d):\n%s", code, out.String())
+	}
+	if sum := last(t, out.String()); sum["ok"] != true || sum["cached"] != float64(1) || sum["pinned"] != float64(1) {
+		t.Fatalf("unexpected offline verify summary: %v", sum)
+	}
+
+	// Help documents fetch.
+	out.Reset()
+	if code := Help("fetch", &out); code != ExitOK || !strings.Contains(out.String(), "ovid fetch [--pin]") {
+		t.Fatalf("Help(fetch) failed (%d):\n%s", code, out.String())
+	}
+}
