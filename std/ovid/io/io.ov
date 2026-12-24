@@ -89,6 +89,7 @@ const F_SETLKW i64 = 7
 // Socket, poll, and clock constants (Linux x86-64).
 const AF_INET i64 = 2
 const SOCK_STREAM i64 = 1
+const SOCK_DGRAM i64 = 2
 const SOCK_NONBLOCK i64 = 2048
 const SOCK_CLOEXEC i64 = 524288
 const SOL_SOCKET i64 = 1
@@ -1384,4 +1385,367 @@ func ConnClose(c *Conn) i64 {
   var fd i64 = c.fd
   c.fd = -1
   return Code(syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0))
+}
+
+// ConnectUDP4 opens a connected non-blocking UDP socket to ip:port.
+func ConnectUDP4(io *Cap, ip i64, port i64, timeoutMs i64) (*Conn, i64) {
+  if port < 1 || port > 65535 || timeoutMs <= 0 {
+    return 0 as *Conn, E_INVAL
+  }
+  var fd i64 = syscall(SYS_SOCKET, AF_INET, (SOCK_DGRAM | SOCK_NONBLOCK) | SOCK_CLOEXEC, 0, 0, 0, 0)
+  if fd < 0 {
+    return 0 as *Conn, Code(fd)
+  }
+  var sa i64 = Alloc(io, 16)
+  store16(sa, AF_INET)
+  store16(sa + 2, bswap16(port))
+  store32(sa + 4, bswap32(ip))
+  store64(sa + 8, 0)
+  var r i64 = syscall(SYS_CONNECT, fd, sa, 16, 0, 0, 0)
+  if r < 0 {
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    return 0 as *Conn, Code(r)
+  }
+  var c *Conn = Alloc(io, sizeof(Conn)) as *Conn
+  c.fd = fd
+  return c, 0
+}
+
+func asciiLower(c i64) i64 {
+  if c >= 65 && c <= 90 {
+    return c + 32
+  }
+  return c
+}
+
+func eqFoldASCII(a bytes, b bytes) bool {
+  if len(a) != len(b) {
+    return false
+  }
+  var i i64 = 0
+  while i < len(a) {
+    if asciiLower(a[i]) != asciiLower(b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+func isSpaceByte(c i64) bool {
+  return c == 32 || c == 9 || c == 13
+}
+
+// LookupHosts searches hosts-formatted text for an IPv4 mapping of host.
+func LookupHosts(io *Cap, hostsText bytes, host bytes) (i64, i64) {
+  if len(host) == 0 {
+    return 0, E_NOENT
+  }
+  var n i64 = len(hostsText)
+  var pos i64 = 0
+  while pos < n {
+    var le i64 = pos
+    while le < n && hostsText[le] != 10 && hostsText[le] != 35 {
+      le = le + 1
+    }
+    var nextLine i64 = le
+    while nextLine < n && hostsText[nextLine] != 10 {
+      nextLine = nextLine + 1
+    }
+    var p i64 = pos
+    while p < le && isSpaceByte(hostsText[p]) {
+      p = p + 1
+    }
+    var ipStart i64 = p
+    while p < le && !isSpaceByte(hostsText[p]) {
+      p = p + 1
+    }
+    if p > ipStart {
+      var ip i64, pe i64 = ParseIPv4(hostsText[ipStart:p])
+      if pe == 0 {
+        while p < le {
+          while p < le && isSpaceByte(hostsText[p]) {
+            p = p + 1
+          }
+          var hs i64 = p
+          while p < le && !isSpaceByte(hostsText[p]) {
+            p = p + 1
+          }
+          if p > hs && eqFoldASCII(hostsText[hs:p], host) {
+            return ip, 0
+          }
+        }
+      }
+    }
+    pos = nextLine + 1
+  }
+  return 0, E_NOENT
+}
+
+func isHostLabelChar(c i64) bool {
+  if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    return true
+  }
+  return c == 45
+}
+
+func buildDNSQuery(io *Cap, host bytes, txid i64) (bytes, i64) {
+  var n i64 = len(host)
+  if n > 1 && host[n - 1] == 46 {
+    n = n - 1
+  }
+  if n <= 0 || n > 253 {
+    return host[0:0], E_INVAL
+  }
+  var pkt bytes = AllocBytes(io, 512)
+  store8(ptr(pkt), (txid >> 8) & 255)
+  store8(ptr(pkt) + 1, txid & 255)
+  store8(ptr(pkt) + 2, 1)
+  store8(ptr(pkt) + 3, 0)
+  store8(ptr(pkt) + 4, 0)
+  store8(ptr(pkt) + 5, 1)
+  var pos i64 = 12
+  var i i64 = 0
+  while i < n {
+    var ls i64 = i
+    while i < n && host[i] != 46 {
+      if !isHostLabelChar(host[i]) {
+        return pkt[0:0], E_INVAL
+      }
+      i = i + 1
+    }
+    var llen i64 = i - ls
+    if llen <= 0 || llen > 63 || (pos + 1 + llen + 5) > 512 {
+      return pkt[0:0], E_INVAL
+    }
+    store8(ptr(pkt) + pos, llen)
+    pos = pos + 1
+    var k i64 = 0
+    while k < llen {
+      store8(ptr(pkt) + pos, host[ls + k])
+      pos = pos + 1
+      k = k + 1
+    }
+    if i < n && host[i] == 46 {
+      i = i + 1
+      if i == n {
+        return pkt[0:0], E_INVAL
+      }
+    }
+  }
+  store8(ptr(pkt) + pos, 0)
+  store8(ptr(pkt) + pos + 1, 0)
+  store8(ptr(pkt) + pos + 2, 1)
+  store8(ptr(pkt) + pos + 3, 0)
+  store8(ptr(pkt) + pos + 4, 1)
+  return pkt[0 : pos + 5], 0
+}
+
+// skipDNSName skips a possibly compressed DNS domain name at off, rejecting pointer loops.
+func skipDNSName(pkt bytes, off i64) i64 {
+  var cur i64 = off
+  var n i64 = len(pkt)
+  var endOff i64 = -1
+  var hops i64 = 0
+  var steps i64 = 0
+  while cur < n && steps < 128 {
+    steps = steps + 1
+    var b i64 = pkt[cur]
+    if b == 0 {
+      if endOff >= 0 {
+        return endOff
+      }
+      return cur + 1
+    }
+    if (b & 192) == 192 {
+      if cur + 1 >= n {
+        return -1
+      }
+      var ptrOff i64 = ((b & 63) << 8) | pkt[cur + 1]
+      if ptrOff >= n {
+        return -1
+      }
+      if endOff < 0 {
+        endOff = cur + 2
+      }
+      hops = hops + 1
+      if hops > 16 {
+        return -1
+      }
+      cur = ptrOff
+    } else if b > 63 {
+      return -1
+    } else {
+      cur = (cur + 1) + b
+      if cur > n {
+        return -1
+      }
+    }
+  }
+  return -1
+}
+
+func u16BE(pkt bytes, off i64) i64 {
+  return (pkt[off] << 8) | pkt[off + 1]
+}
+
+func parseDNSResp(pkt bytes, txid i64) (i64, i64) {
+  var n i64 = len(pkt)
+  if n < 12 {
+    return 0, E_IO
+  }
+  if u16BE(pkt, 0) != txid {
+    return 0, E_IO
+  }
+  var flags i64 = u16BE(pkt, 2)
+  if (flags & 32768) == 0 {
+    return 0, E_IO
+  }
+  if (flags & 15) != 0 {
+    return 0, E_NOENT
+  }
+  var qd i64 = u16BE(pkt, 4)
+  var an i64 = u16BE(pkt, 6)
+  if an <= 0 {
+    return 0, E_NOENT
+  }
+  var pos i64 = 12
+  var qi i64 = 0
+  while qi < qd {
+    pos = skipDNSName(pkt, pos)
+    if pos < 0 || pos + 4 > n {
+      return 0, E_IO
+    }
+    pos = pos + 4
+    qi = qi + 1
+  }
+  var ai i64 = 0
+  while ai < an {
+    pos = skipDNSName(pkt, pos)
+    if pos < 0 || pos + 10 > n {
+      return 0, E_IO
+    }
+    var rtype i64 = u16BE(pkt, pos)
+    var rclass i64 = u16BE(pkt, pos + 2)
+    var rdlen i64 = u16BE(pkt, pos + 8)
+    pos = pos + 10
+    if pos + rdlen > n {
+      return 0, E_IO
+    }
+    if rtype == 1 && rclass == 1 && rdlen == 4 {
+      return IPv4(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]), 0
+    }
+    pos = pos + rdlen
+    ai = ai + 1
+  }
+  return 0, E_NOENT
+}
+
+// ResolveDNS4 queries serverIP:serverPort over UDP for an A record of host within timeoutMs.
+func ResolveDNS4(io *Cap, serverIP i64, serverPort i64, host bytes, timeoutMs i64) (i64, i64) {
+  if timeoutMs <= 0 {
+    return 0, E_TIMEDOUT
+  }
+  var deadline i64 = MonotonicMs(io) + timeoutMs
+  var txid i64 = (MonotonicMs(io) ^ Getpid(io)) & 65535
+  if txid == 0 {
+    txid = 1
+  }
+  var query bytes, qe i64 = buildDNSQuery(io, host, txid)
+  if qe != 0 {
+    return 0, qe
+  }
+  var rem i64 = deadline - MonotonicMs(io)
+  var c *Conn, ce i64 = ConnectUDP4(io, serverIP, serverPort, rem)
+  if ce != 0 {
+    return 0, ce
+  }
+  rem = deadline - MonotonicMs(io)
+  var _, we i64 = ConnWrite(io, c, query, rem)
+  if we != 0 {
+    ConnClose(c)
+    return 0, we
+  }
+  var resp bytes = AllocBytes(io, 512)
+  rem = deadline - MonotonicMs(io)
+  var rn i64, re i64 = ConnRead(io, c, resp, rem)
+  ConnClose(c)
+  if re != 0 {
+    return 0, re
+  }
+  return parseDNSResp(resp[0:rn], txid)
+}
+
+// ResolveIPv4 resolves host using IPv4 literals, /etc/hosts, localhost, and /etc/resolv.conf.
+func ResolveIPv4(io *Cap, host bytes, timeoutMs i64) (i64, i64) {
+  if timeoutMs <= 0 {
+    return 0, E_TIMEDOUT
+  }
+  var deadline i64 = MonotonicMs(io) + timeoutMs
+  var lit i64, le i64 = ParseIPv4(host)
+  if le == 0 {
+    return lit, 0
+  }
+  var hsrc bytes, he i64 = ReadFile(io, "/etc/hosts")
+  if he == 0 {
+    var hip i64, hle i64 = LookupHosts(io, hsrc, host)
+    if hle == 0 {
+      return hip, 0
+    }
+  }
+  if eqFoldASCII(host, "localhost") {
+    return IPv4(127, 0, 0, 1), 0
+  }
+  var rc bytes, rce i64 = ReadFile(io, "/etc/resolv.conf")
+  if rce != 0 {
+    return 0, rce
+  }
+  var tried i64 = 0
+  var lastErr i64 = E_NOENT
+  var pos i64 = 0
+  var n i64 = len(rc)
+  while pos < n && tried < 3 {
+    var end i64 = pos
+    while end < n && rc[end] != 10 && rc[end] != 35 {
+      end = end + 1
+    }
+    var nextLine i64 = end
+    while nextLine < n && rc[nextLine] != 10 {
+      nextLine = nextLine + 1
+    }
+    var p i64 = pos
+    while p < end && isSpaceByte(rc[p]) {
+      p = p + 1
+    }
+    var ks i64 = p
+    while p < end && !isSpaceByte(rc[p]) {
+      p = p + 1
+    }
+    if p > ks && eqFoldASCII(rc[ks:p], "nameserver") {
+      while p < end && isSpaceByte(rc[p]) {
+        p = p + 1
+      }
+      var nsStart i64 = p
+      while p < end && !isSpaceByte(rc[p]) {
+        p = p + 1
+      }
+      if p > nsStart {
+        var nsIP i64, nse i64 = ParseIPv4(rc[nsStart:p])
+        if nse == 0 {
+          tried = tried + 1
+          var rem i64 = deadline - MonotonicMs(io)
+          if rem <= 0 {
+            return 0, E_TIMEDOUT
+          }
+          var rip i64, de i64 = ResolveDNS4(io, nsIP, 53, host, rem)
+          if de == 0 {
+            return rip, 0
+          }
+          lastErr = de
+        }
+      }
+    }
+    pos = nextLine + 1
+  }
+  return 0, lastErr
 }

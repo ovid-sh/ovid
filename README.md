@@ -212,5 +212,5 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-No HTTP client, no URL imports, no package
+No TLS/HTTPS, no URL imports, no package
 server. See `COMMITMENTS.md`.

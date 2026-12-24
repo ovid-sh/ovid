@@ -117,6 +117,8 @@ func UseContracts(io *ovid/io.Cap) i64 {
   }
   ovid/http.SetTimeoutMs(c, 500)
   ovid/http.SetMaxBytes(c, 1024)
+  ovid/http.SetMaxRedirects(c, 3)
+  ovid/http.SetDNSServer(c, ovid/io.IPv4(127, 0, 0, 1), 53)
   return ovid/io.IPv4(127, 0, 0, 1)
 }
 
@@ -148,6 +150,8 @@ func main(io *ovid/io.Cap) i64 {
 		"fn:ovid/io.IPv4",
 		"fn:ovid/http.SetTimeoutMs",
 		"fn:ovid/http.SetMaxBytes",
+		"fn:ovid/http.SetMaxRedirects",
+		"fn:ovid/http.SetDNSServer",
 		"fn:ovid/http.ReplyStatus",
 		"fn:ovid/http.ReplyErr",
 		"fn:demo.UseContracts",

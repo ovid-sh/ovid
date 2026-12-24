@@ -8,15 +8,20 @@ const ERR_URL i64 = 4
 const ERR_CONNECT i64 = 5
 const ERR_TIMEOUT i64 = 6
 const ERR_IO i64 = 7
+const ERR_DNS i64 = 8
+const ERR_TOO_MANY_REDIRECTS i64 = 9
 
 // Default client limits: every request has an end-to-end deadline and response cap.
 const DEFAULT_TIMEOUT_MS i64 = 10000
 const MAX_RESPONSE i64 = 8 << 20
 
-// Client holds the timeout and response-size limits enforced on every request.
+// Client holds the timeout, response-size, redirect, and DNS settings for requests.
 type Client struct {
   timeoutMs i64
   maxBytes i64
+  maxRedirects i64
+  dnsIP i64
+  dnsPort i64
 }
 
 // Reply holds an HTTP response or the client/transport error that stopped it.
@@ -28,19 +33,25 @@ type Reply struct {
   osErr i64
 }
 
-// URL is a parsed http:// URL resolved to an IPv4 address and TCP port.
+// URL is a parsed http:// URL resolved to a target and host (IPv4 or DNS name).
 type URL struct {
   ip i64
   port i64
+  hasIP bool
+  hostName bytes
   host bytes
   target bytes
 }
 
 // NewClient constructs a Client with DEFAULT_TIMEOUT_MS and MAX_RESPONSE limits.
+// Redirects are disabled by default (maxRedirects = 0) and system DNS is used.
 func NewClient(io *ovid/io.Cap) *Client {
   var c *Client = ovid/io.Alloc(io, sizeof(Client)) as *Client
   c.timeoutMs = DEFAULT_TIMEOUT_MS
   c.maxBytes = MAX_RESPONSE
+  c.maxRedirects = 0
+  c.dnsIP = 0
+  c.dnsPort = 53
   return c
 }
 
@@ -63,6 +74,29 @@ func SetMaxBytes(c *Client, n i64) i64 {
     return -1
   }
   c.maxBytes = n
+  return 0
+}
+
+// SetMaxRedirects sets the redirect limit in [0, 10]; 0 disables redirects.
+// @requires c != 0 as *Client
+// @ensures (0 <= n && n <= 10) || result == -1
+func SetMaxRedirects(c *Client, n i64) i64 {
+  if n < 0 || n > 10 {
+    return -1
+  }
+  c.maxRedirects = n
+  return 0
+}
+
+// SetDNSServer overrides the UDP DNS server (pass ip = 0 to restore system resolver).
+// @requires c != 0 as *Client
+// @ensures (1 <= port && port <= 65535) || result == -1
+func SetDNSServer(c *Client, ip i64, port i64) i64 {
+  if port < 1 || port > 65535 {
+    return -1
+  }
+  c.dnsIP = ip
+  c.dnsPort = port
   return 0
 }
 
@@ -107,7 +141,42 @@ func failReply(io *ovid/io.Cap, code i64, osErr i64) *Reply {
   return r
 }
 
-// ParseURL parses an http://<ipv4|localhost>[:port][/path][?query] URL.
+func validHostname(h bytes) bool {
+  var n i64 = len(h)
+  if n <= 0 || n > 253 {
+    return false
+  }
+  var allDigitDot bool = true
+  var i i64 = 0
+  while i < n {
+    var ls i64 = i
+    while i < n && h[i] != 46 {
+      var ch i64 = h[i]
+      var digit bool = ch >= 48 && ch <= 57
+      var alpha bool = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+      if !digit && !alpha && ch != 45 {
+        return false
+      }
+      if !digit {
+        allDigitDot = false
+      }
+      i = i + 1
+    }
+    var llen i64 = i - ls
+    if llen <= 0 || llen > 63 || h[ls] == 45 || h[i - 1] == 45 {
+      return false
+    }
+    if i < n && h[i] == 46 {
+      i = i + 1
+      if i == n {
+        return false
+      }
+    }
+  }
+  return !allDigitDot
+}
+
+// ParseURL parses an http://<ipv4|hostname>[:port][/path][?query] URL.
 func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
   var n i64 = len(raw)
   if n < 8 || !lowerEq(raw[0:7], "http://") {
@@ -169,18 +238,17 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
       return 0 as *URL, ERR_URL
     }
   }
-  var ip i64 = 0
-  if lowerEq(hostName, "localhost") {
-    ip = ovid/io.IPv4(127, 0, 0, 1)
-  } else {
-    var parsed i64, pe i64 = ovid/io.ParseIPv4(hostName)
-    if pe != 0 {
-      return 0 as *URL, ERR_URL
-    }
-    ip = parsed
-  }
   var u *URL = ovid/io.Alloc(io, sizeof(URL)) as *URL
-  u.ip = ip
+  var parsed i64, pe i64 = ovid/io.ParseIPv4(hostName)
+  if pe == 0 {
+    u.ip = parsed
+    u.hasIP = true
+  } else if validHostname(hostName) {
+    u.hasIP = false
+    u.hostName = copyOf(io, hostName)
+  } else {
+    return 0 as *URL, ERR_URL
+  }
   u.port = port
   u.host = copyOf(io, auth)
   if authEnd >= lim {
@@ -377,21 +445,31 @@ func Post(io *ovid/io.Cap, c *Client, url bytes, body bytes) *Reply {
   return Do(io, c, req, url)
 }
 
-// Do executes req against url under c's deadline and response limit, closing the socket before return.
-func Do(io *ovid/io.Cap, c *Client, req *Request, url bytes) *Reply {
-  if c == 0 as *Client || req == 0 as *Request || !validName(req.method) {
-    return failReply(io, ERR_SYNTAX, 0)
-  }
-  var u *URL, ue i64 = ParseURL(io, url)
-  if ue != 0 {
-    return failReply(io, ue, 0)
-  }
-  var deadline i64 = ovid/io.MonotonicMs(io) + c.timeoutMs
+func doOnce(io *ovid/io.Cap, c *Client, req *Request, u *URL, deadline i64) *Reply {
   var rem i64 = deadline - ovid/io.MonotonicMs(io)
   if rem <= 0 {
     return failReply(io, ERR_TIMEOUT, 0)
   }
-  var conn *ovid/io.Conn, ce i64 = ovid/io.ConnectTCP4(io, u.ip, u.port, rem)
+  var ip i64 = u.ip
+  if !u.hasIP {
+    var de i64 = 0
+    if c.dnsIP != 0 {
+      ip, de = ovid/io.ResolveDNS4(io, c.dnsIP, c.dnsPort, u.hostName, rem)
+    } else {
+      ip, de = ovid/io.ResolveIPv4(io, u.hostName, rem)
+    }
+    if de != 0 {
+      if de == ovid/io.E_TIMEDOUT {
+        return failReply(io, ERR_TIMEOUT, de)
+      }
+      return failReply(io, ERR_DNS, de)
+    }
+    rem = deadline - ovid/io.MonotonicMs(io)
+    if rem <= 0 {
+      return failReply(io, ERR_TIMEOUT, 0)
+    }
+  }
+  var conn *ovid/io.Conn, ce i64 = ovid/io.ConnectTCP4(io, ip, u.port, rem)
   if ce != 0 {
     if ce == ovid/io.E_TIMEDOUT {
       return failReply(io, ERR_TIMEOUT, ce)
@@ -457,4 +535,109 @@ func Do(io *ovid/io.Cap, c *Client, req *Request, url bytes) *Reply {
   }
   ovid/io.ConnClose(conn)
   return parseReply(io, ovid/mem.Bytes(rb), c.maxBytes)
+}
+
+func isRedirectStatus(st i64) bool {
+  return st == 301 || st == 302 || st == 303 || st == 307 || st == 308
+}
+
+func resolveLocation(io *ovid/io.Cap, cur *URL, loc bytes) (*URL, i64) {
+  if len(loc) >= 7 && lowerEq(loc[0:7], "http://") {
+    return ParseURL(io, loc)
+  }
+  if len(loc) == 0 || loc[0] != 47 {
+    return 0 as *URL, ERR_URL
+  }
+  var i i64 = 0
+  while i < len(loc) {
+    if loc[i] < 33 || loc[i] == 127 {
+      return 0 as *URL, ERR_URL
+    }
+    i = i + 1
+  }
+  var lim i64 = 0
+  while lim < len(loc) && loc[lim] != 35 {
+    lim = lim + 1
+  }
+  var nextU *URL = ovid/io.Alloc(io, sizeof(URL)) as *URL
+  nextU.ip = cur.ip
+  nextU.port = cur.port
+  nextU.hasIP = cur.hasIP
+  nextU.hostName = cur.hostName
+  nextU.host = cur.host
+  nextU.target = copyOf(io, loc[0:lim])
+  return nextU, 0
+}
+
+func nextHeaders(io *ovid/io.Cap, hdr bytes, dropCreds bool, dropBody bool) bytes {
+  var b *ovid/mem.Buf = ovid/mem.New(io, len(hdr))
+  var pos i64 = 0
+  while pos < len(hdr) {
+    var col i64 = pos
+    while col < len(hdr) && hdr[col] != 58 {
+      col = col + 1
+    }
+    var le i64 = pos
+    while le < len(hdr) && hdr[le] != 10 {
+      le = le + 1
+    }
+    var end i64 = le
+    if end < len(hdr) {
+      end = end + 1
+    }
+    var name bytes = hdr[pos:col]
+    var drop bool = lowerEq(name, "host")
+    if dropBody && (lowerEq(name, "content-length") || lowerEq(name, "content-type")) {
+      drop = true
+    }
+    if dropCreds && (lowerEq(name, "authorization") || lowerEq(name, "cookie")) {
+      drop = true
+    }
+    if !drop {
+      ovid/mem.WBytes(io, b, hdr[pos:end])
+    }
+    pos = end
+  }
+  return ovid/mem.Bytes(b)
+}
+
+// Do executes req against url under c's deadline and response limit, closing the socket before return.
+func Do(io *ovid/io.Cap, c *Client, req *Request, url bytes) *Reply {
+  if c == 0 as *Client || req == 0 as *Request || !validName(req.method) {
+    return failReply(io, ERR_SYNTAX, 0)
+  }
+  var u *URL, ue i64 = ParseURL(io, url)
+  if ue != 0 {
+    return failReply(io, ue, 0)
+  }
+  var deadline i64 = ovid/io.MonotonicMs(io) + c.timeoutMs
+  var curReq *Request = req
+  var rep *Reply = doOnce(io, c, curReq, u, deadline)
+  var hops i64 = 0
+  while c.maxRedirects > 0 && rep.err == 0 && isRedirectStatus(rep.status) && ReplyHasHeader(rep, "location") {
+    if hops >= c.maxRedirects {
+      return failReply(io, ERR_TOO_MANY_REDIRECTS, 0)
+    }
+    var nextU *URL, le i64 = resolveLocation(io, u, ReplyHeader(rep, "location"))
+    if le != 0 {
+      return failReply(io, le, 0)
+    }
+    var method bytes = curReq.method
+    var dropBody bool = false
+    if (rep.status == 301 || rep.status == 302 || rep.status == 303) && !ovid/mem.Eq(method, "GET") && !ovid/mem.Eq(method, "HEAD") {
+      method = "GET"
+      dropBody = true
+    }
+    var nr *Request = NewRequest(io, method, nextU.target)
+    if !dropBody {
+      SetBody(io, nr, curReq.body)
+    }
+    var crossOrigin bool = nextU.port != u.port || !lowerEq(nextU.host, u.host)
+    nr.hdr = nextHeaders(io, curReq.hdr, crossOrigin, dropBody)
+    u = nextU
+    curReq = nr
+    hops = hops + 1
+    rep = doOnce(io, c, curReq, u, deadline)
+  }
+  return rep
 }
