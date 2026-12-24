@@ -2,11 +2,25 @@ package tool
 
 import (
 	"bytes"
+	"os"
 	"testing"
+
+	"ovid/internal/verify"
 )
+
+func needZ3(t *testing.T) {
+	t.Helper()
+	if _, err := verify.FindZ3(""); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("z3 required in CI: %v", err)
+		}
+		t.Skipf("z3 not found; install z3 or set OVID_Z3 (%v)", err)
+	}
+}
 
 func TestVerifyCommand(t *testing.T) {
 	t.Run("proved", func(t *testing.T) {
+		needZ3(t)
 		dir := mkmod(t, map[string]string{
 			"demo/main.ov": `package demo
 import ovid/io
@@ -50,6 +64,7 @@ func main(io *ovid/io.Cap) i64 {
 	})
 
 	t.Run("refuted", func(t *testing.T) {
+		needZ3(t)
 		dir := mkmod(t, map[string]string{
 			"demo/main.ov": `package demo
 import ovid/io
@@ -97,6 +112,7 @@ func main(io *ovid/io.Cap) i64 {
 	})
 
 	t.Run("filter_and_not_found", func(t *testing.T) {
+		needZ3(t)
 		dir := mkmod(t, map[string]string{
 			"demo/main.ov": `package demo
 import ovid/io

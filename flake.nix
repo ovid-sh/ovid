@@ -229,6 +229,7 @@
             version = "0"; # not the commit: a new commit alone should not rerun the suite
             src = testSrc;
             vendorHash = null;
+            nativeCheckInputs = [ pkgs.z3 ];
             env.CGO_ENABLED = 0;
             buildPhase = "runHook preBuild; go vet ./...; runHook postBuild";
             checkPhase = "runHook preCheck; go test -count=1 ./...; runHook postCheck";
@@ -326,7 +327,7 @@
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.go pkgs.gopls pkgs.jq self.packages.${pkgs.stdenv.hostPlatform.system}.ovid ];
+          packages = [ pkgs.go pkgs.gopls pkgs.jq pkgs.z3 self.packages.${pkgs.stdenv.hostPlatform.system}.ovid ];
         };
       });
     };

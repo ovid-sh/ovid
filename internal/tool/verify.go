@@ -43,13 +43,13 @@ func Verify(dir string, opts VerifyOpts, w io.Writer) int {
 		})
 		return ExitFail
 	}
-	z3Path, err := verify.FindZ3(opts.Z3Path)
-	if err != nil {
-		return fail(w, "verify", err.Error(), "install z3, set OVID_Z3, or pass --z3 <path>")
-	}
 	ms, err := verify.ExtractModuleSpecs(m)
 	if err != nil {
 		return fail(w, "spec", err.Error(), "check @requires, @ensures, @invariant, and @assert comment syntax")
+	}
+	z3Path, err := verify.FindZ3(opts.Z3Path)
+	if err != nil {
+		return fail(w, "verify", err.Error(), "install z3, set OVID_Z3, or pass --z3 <path>")
 	}
 
 	var targets []verifyTarget

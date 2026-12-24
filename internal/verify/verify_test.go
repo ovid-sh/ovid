@@ -42,6 +42,7 @@ func loadTestModule(t *testing.T, files map[string]string) *module.Module {
 
 func verifyMap(t *testing.T, files map[string]string) map[string]FuncResult {
 	t.Helper()
+	needZ3(t)
 	m := loadTestModule(t, files)
 	res, err := VerifyModule(m, Options{}, false)
 	if err != nil {
@@ -54,6 +55,16 @@ func verifyMap(t *testing.T, files map[string]string) map[string]FuncResult {
 		out[r.Func] = r
 	}
 	return out
+}
+
+func needZ3(t *testing.T) {
+	t.Helper()
+	if _, err := FindZ3(""); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("z3 required in CI: %v", err)
+		}
+		t.Skipf("z3 not found; install z3 or set OVID_Z3 (%v)", err)
+	}
 }
 
 func TestVerifyParseDec(t *testing.T) {
@@ -293,6 +304,7 @@ func main(io *ovid/io.Cap) i64 {
 }
 
 func TestVerifyRealOvidCode(t *testing.T) {
+	needZ3(t)
 	progDir, err := filepath.Abs("../../prog")
 	if err != nil {
 		t.Fatal(err)

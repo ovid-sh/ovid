@@ -170,7 +170,7 @@ results in `docs/AGENT_FEEDBACK.md`. See
 
 ```sh
 nix run github:ovid-sh/ovid -- check   # the toolchain, nothing installed
-nix develop                            # go, gopls, jq, and ovid
+nix develop                            # go, gopls, jq, z3, and ovid
 nix flake check                        # go test; on x86_64-linux also prog/, self-hosting, a NixOS VM
 ```
 

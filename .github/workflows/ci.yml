@@ -28,6 +28,8 @@ jobs:
           for t in linux/arm64 windows/amd64; do
             GOOS=${t%/*} GOARCH=${t#*/} go vet ./... || exit 1
           done
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
       - run: go test -count=1 ./...
       # Build time and size of the self-hosted compiler, kept with the run
       # (#11). A shared runner is noisy, so this is a record, not a check;
@@ -44,6 +46,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
+      - name: Install Z3
+        run: brew install z3
       - run: go test -count=1 ./...
 
   # The flake (#151): nix flake check on each system it builds here. On
