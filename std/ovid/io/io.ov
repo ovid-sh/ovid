@@ -73,8 +73,15 @@ const SYS_EXECVE i64 = 59
 const SYS_WAIT4 i64 = 61
 const SYS_KILL i64 = 62
 const SYS_PIPE2 i64 = 293
+const SYS_FLOCK i64 = 73
 const F_SETLK i64 = 6
 const F_SETLKW i64 = 7
+
+// Flock operations (SYS_FLOCK).
+const FLOCK_SH i64 = 1
+const FLOCK_EX i64 = 2
+const FLOCK_NB i64 = 4
+const FLOCK_UN i64 = 8
 
 // WaitNoHang flag and signal numbers, for WaitNoHang and Kill.
 const WNOHANG i64 = 1
@@ -1096,4 +1103,14 @@ func Kill(io *Cap, pid i64, sig i64) i64 {
 // Getpid returns the calling process's PID.
 func Getpid(io *Cap) i64 {
   return syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0)
+}
+
+// Flock applies or removes a BSD advisory lock (FLOCK_SH, FLOCK_EX, FLOCK_UN,
+// optionally OR'd with FLOCK_NB) on open file f, retrying EINTR. Returns 0 or errno.
+func Flock(io *Cap, f *File, op i64) i64 {
+  var r i64 = syscall(SYS_FLOCK, f.fd, op, 0, 0, 0, 0)
+  while r == 0 - E_INTR {
+    r = syscall(SYS_FLOCK, f.fd, op, 0, 0, 0, 0)
+  }
+  return Code(r)
 }

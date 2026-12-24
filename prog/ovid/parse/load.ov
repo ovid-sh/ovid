@@ -676,3 +676,55 @@ func Load(io *ovid/io.Cap, dir bytes, std bytes, notests bool) *Mod {
   IndexFuncs(m)
   return m
 }
+
+// Reload re-parses an existing module from its current in-memory File sources,
+// preserving package/file layout and entry point.
+func Reload(m *Mod) *Mod {
+  var nm *Mod = ovid/io.Alloc(m.io, sizeof(Mod)) as *Mod
+  nm.io = m.io
+  nm.notests = m.notests
+  nm.dir = m.dir
+  nm.name = m.name
+  nm.entry = m.entry
+  nm.std = m.std
+  nm.modsrc = m.modsrc
+  nm.out = ovid/mem.New(m.io, 4096)
+  var ptail *Pkg = 0 as *Pkg
+  var k *Pkg = m.pkgs
+  while k != 0 as *Pkg {
+    var nk *Pkg = ovid/io.Alloc(m.io, sizeof(Pkg)) as *Pkg
+    nk.path = k.path
+    nk.std = k.std
+    var ftail *File = 0 as *File
+    var f *File = k.files
+    while f != 0 as *File {
+      var nf *File = ovid/io.Alloc(m.io, sizeof(File)) as *File
+      nf.rel = f.rel
+      nf.disp = f.disp
+      nf.src = f.src
+      nf.std = f.std
+      if ftail == 0 as *File {
+        nk.files = nf
+      } else {
+        ftail.next = nf
+      }
+      ftail = nf
+      f = f.next
+    }
+    if ptail == 0 as *Pkg {
+      nm.pkgs = nk
+    } else {
+      ptail.next = nk
+    }
+    ptail = nk
+    AddPackage(nm, nk)
+    if nk.ok != 0 {
+      nm.npkg = nm.npkg + 1
+    }
+    k = k.next
+  }
+  if nm.nerr == 0 {
+    IndexFuncs(nm)
+  }
+  return nm
+}

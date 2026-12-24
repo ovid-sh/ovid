@@ -1,0 +1,484 @@
+package ovid/cli
+
+import ovid/io
+import ovid/mem
+import ovid/parse
+import ovid/check
+
+// Splice is one byte range [off, end) in file to replace with the new name.
+type Splice struct {
+  file *ovid/parse.File
+  off i64
+  end i64
+  next *Splice
+}
+
+// Ren holds state while planning and checking a rename.
+type Ren struct {
+  io *ovid/io.Cap
+  m *ovid/parse.Mod
+  t *Target
+  to bytes
+  sps *Splice
+}
+
+// ChangedFile holds the old and rewritten source bytes for one modified file.
+type ChangedFile struct {
+  file *ovid/parse.File
+  oldSrc bytes
+  newSrc bytes
+  next *ChangedFile
+}
+
+// IsIdentByte reports whether c may continue an identifier.
+func IsIdentByte(c i64) bool {
+  return c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+}
+
+// IsIdent reports whether s is a non-empty Ovid identifier.
+func IsIdent(s bytes) bool {
+  if len(s) == 0 {
+    return false
+  }
+  var first i64 = load8(ptr(s))
+  if !IsIdentByte(first) || (first >= 48 && first <= 57) {
+    return false
+  }
+  var i i64 = 1
+  while i < len(s) {
+    if !IsIdentByte(load8(ptr(s) + i)) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+// IsKeyword reports whether s is an Ovid reserved word or builtin name.
+func IsKeyword(io *ovid/io.Cap, s bytes) bool {
+  var b *ovid/mem.Buf = ovid/mem.New(io, len(s) + 4)
+  ovid/mem.WByte(io, b, 32)
+  ovid/mem.WBytes(io, b, s)
+  ovid/mem.WByte(io, b, 32)
+  return HasSubstr(" package import const type struct func var if else while break continue return true false as syscall load8 load16 load32 load64 store8 store16 store32 store64 bswap16 bswap32 bswap64 ushr umulhi ult udiv urem wadd wsub wmul strptr strlen i64 bool ", bytes(b.data, b.len))
+}
+
+// HasLocalStmt reports whether statement tree s declares a local named name.
+func HasLocalStmt(s *ovid/parse.Node, name bytes) bool {
+  while s != 0 as *ovid/parse.Node {
+    if s.op == ovid/parse.OP_VAR && ovid/mem.Eq(s.name, name) {
+      return true
+    }
+    if s.op == ovid/parse.OP_VAR2 && (ovid/mem.Eq(s.name, name) || ovid/mem.Eq(s.name2, name)) {
+      return true
+    }
+    if HasLocalStmt(s.then, name) || HasLocalStmt(s.els, name) || HasLocalStmt(s.body, name) {
+      return true
+    }
+    s = s.next
+  }
+  return false
+}
+
+// HasLocalIn reports whether func fn declares a parameter or local named name.
+func HasLocalIn(fn *ovid/parse.Decl, name bytes) bool {
+  if ovid/parse.FindDecl(fn.sub, name) != 0 as *ovid/parse.Decl {
+    return true
+  }
+  return HasLocalStmt(fn.body, name)
+}
+
+// FailConflict prints a conflict error message naming what r.to collides with.
+func FailConflict(r *Ren, kind bytes, d *ovid/parse.Decl) i64 {
+  var b *ovid/mem.Buf = ovid/mem.New(r.io, 256)
+  ovid/mem.WBytes(r.io, b, "renaming to ")
+  ovid/mem.WBytes(r.io, b, r.to)
+  ovid/mem.WBytes(r.io, b, " collides with ")
+  if len(kind) > 0 {
+    ovid/mem.WBytes(r.io, b, kind)
+    ovid/mem.WBytes(r.io, b, r.t.pkg.path)
+    ovid/mem.WByte(r.io, b, 46)
+    ovid/mem.WBytes(r.io, b, d.name)
+  } else {
+    ovid/mem.WBytes(r.io, b, "a local in fn:")
+    ovid/mem.WBytes(r.io, b, r.t.pkg.path)
+    ovid/mem.WByte(r.io, b, 46)
+    ovid/mem.WBytes(r.io, b, d.name)
+  }
+  return Fail(r.io, "conflict", bytes(b.data, b.len))
+}
+
+// CheckCollision reports whether renaming target r.t to r.to would clash in scope.
+func CheckCollision(r *Ren) bool {
+  var t *Target = r.t
+  var k *ovid/parse.Pkg = t.pkg
+  if t.kind == T_FUNC || t.kind == T_CONST {
+    var d *ovid/parse.Decl = ovid/parse.FindDecl(k.fs, r.to)
+    if d != 0 as *ovid/parse.Decl {
+      FailConflict(r, "fn:", d)
+      return true
+    }
+    d = ovid/parse.FindDecl(k.cs, r.to)
+    if d != 0 as *ovid/parse.Decl {
+      FailConflict(r, "cn:", d)
+      return true
+    }
+    if t.kind == T_CONST {
+      var fn *ovid/parse.Decl = k.fs
+      while fn != 0 as *ovid/parse.Decl {
+        if HasLocalIn(fn, r.to) {
+          FailConflict(r, "", fn)
+          return true
+        }
+        fn = fn.next
+      }
+    }
+    return false
+  }
+  if t.kind == T_TYPE {
+    var ty *ovid/parse.Decl = ovid/parse.FindDecl(k.ts, r.to)
+    if ty != 0 as *ovid/parse.Decl {
+      FailConflict(r, "ty:", ty)
+      return true
+    }
+    return false
+  }
+  if t.kind == T_FIELD {
+    var fl *ovid/parse.Decl = ovid/parse.FindDecl(t.own.sub, r.to)
+    if fl != 0 as *ovid/parse.Decl {
+      FailConflict(r, "fld:", fl)
+      return true
+    }
+    return false
+  }
+  if HasLocalIn(t.own, r.to) {
+    FailConflict(r, "", t.own)
+    return true
+  }
+  var c *ovid/parse.Decl = ovid/parse.FindDecl(k.cs, r.to)
+  if c != 0 as *ovid/parse.Decl {
+    FailConflict(r, "cn:", c)
+    return true
+  }
+  return false
+}
+
+// DocNameTok returns the opening word slice of t.d's doc comment if it matches old.
+func DocNameTok(t *Target, old bytes) bytes {
+  var none bytes = bytes(0, 0)
+  if t.d == 0 as *ovid/parse.Decl || t.kind == T_PARAM {
+    return none
+  }
+  var src bytes = t.d.file.src
+  var lineStart i64 = t.d.off
+  while lineStart > 0 && load8(ptr(src) + (lineStart - 1)) != 10 {
+    lineStart = lineStart - 1
+  }
+  var docStart i64 = -1
+  var pos i64 = lineStart
+  while pos > 0 {
+    var prevEnd i64 = pos - 1
+    var prevStart i64 = prevEnd
+    while prevStart > 0 && load8(ptr(src) + (prevStart - 1)) != 10 {
+      prevStart = prevStart - 1
+    }
+    var p i64 = prevStart
+    while p < prevEnd && (load8(ptr(src) + p) == 32 || load8(ptr(src) + p) == 9) {
+      p = p + 1
+    }
+    if p + 1 >= prevEnd || load8(ptr(src) + p) != 47 || load8(ptr(src) + p + 1) != 47 {
+      break
+    }
+    docStart = p + 2
+    pos = prevStart
+  }
+  if docStart < 0 {
+    return none
+  }
+  var i i64 = docStart
+  while i < len(src) && (load8(ptr(src) + i) == 32 || load8(ptr(src) + i) == 9) {
+    i = i + 1
+  }
+  var end i64 = i + len(old)
+  if end > len(src) || !ovid/mem.Eq(bytes(ptr(src) + i, len(old)), old) {
+    return none
+  }
+  if end < len(src) && IsIdentByte(load8(ptr(src) + end)) {
+    return none
+  }
+  return bytes(ptr(src) + i, len(old))
+}
+
+// AddSplice records tok (expected to equal r.t.name in file f) in (f.ord, off) order.
+// Returns 1 if inserted, 0 if duplicate, -1 if f is in std.
+func AddSplice(r *Ren, f *ovid/parse.File, tok bytes) i64 {
+  if f.std != 0 {
+    return -1
+  }
+  var old bytes = r.t.name
+  var off i64 = ptr(tok) - ptr(f.src)
+  var end i64 = off + len(tok)
+  if off < 0 || end > len(f.src) || !ovid/mem.Eq(tok, old) {
+    return 0
+  }
+  var prev *Splice = 0 as *Splice
+  var cur *Splice = r.sps
+  while cur != 0 as *Splice {
+    if cur.file.ord > f.ord || (cur.file.ord == f.ord && cur.off >= off) {
+      break
+    }
+    prev = cur
+    cur = cur.next
+  }
+  if cur != 0 as *Splice && cur.file == f && cur.off == off {
+    return 0
+  }
+  var sp *Splice = ovid/io.Alloc(r.io, sizeof(Splice)) as *Splice
+  sp.file = f
+  sp.off = off
+  sp.end = end
+  sp.next = cur
+  if prev == 0 as *Splice {
+    r.sps = sp
+  } else {
+    prev.next = sp
+  }
+  return 1
+}
+
+// BuildChanges builds newSrc for each file touched by sorted splice list sps.
+func BuildChanges(io *ovid/io.Cap, sps *Splice, to bytes) *ChangedFile {
+  var head *ChangedFile = 0 as *ChangedFile
+  var tail *ChangedFile = 0 as *ChangedFile
+  var sp *Splice = sps
+  while sp != 0 as *Splice {
+    var f *ovid/parse.File = sp.file
+    var b *ovid/mem.Buf = ovid/mem.New(io, len(f.src) + 64)
+    var prev i64 = 0
+    while sp != 0 as *Splice && sp.file == f {
+      if sp.off < prev {
+        return 0 as *ChangedFile
+      }
+      ovid/mem.WBytes(io, b, bytes(ptr(f.src) + prev, sp.off - prev))
+      ovid/mem.WBytes(io, b, to)
+      prev = sp.end
+      sp = sp.next
+    }
+    ovid/mem.WBytes(io, b, bytes(ptr(f.src) + prev, len(f.src) - prev))
+    var cf *ChangedFile = ovid/io.Alloc(io, sizeof(ChangedFile)) as *ChangedFile
+    cf.file = f
+    cf.oldSrc = f.src
+    cf.newSrc = bytes(b.data, b.len)
+    if tail == 0 as *ChangedFile {
+      head = cf
+    } else {
+      tail.next = cf
+    }
+    tail = cf
+  }
+  return head
+}
+
+// DoRename performs target resolution, validation, check-then-write, and receipt emission.
+func DoRename(io *ovid/io.Cap, a *Args, to bytes) i64 {
+  var m *ovid/parse.Mod = LoadArgs(io, a, false)
+  if m == 0 as *ovid/parse.Mod {
+    return 1
+  }
+  var beforeErrs i64 = ovid/check.RunMode(io, m, false, true)
+  var t *Target = ResolveTarget(io, m, a)
+  if t == 0 as *Target {
+    return 1
+  }
+  if t.pkg.std != 0 {
+    return Fail(io, "std", "declaration is in a shipped package")
+  }
+  if ovid/mem.Eq(t.name, to) {
+    return Fail(io, "bad_name", "declaration is already named that")
+  }
+  if t.kind == T_FUNC && ovid/mem.Eq(t.pkg.path, m.entry) {
+    if ovid/mem.Eq(t.name, "main") {
+      return Fail(io, "bad_name", "main is the entry point and cannot be renamed")
+    }
+    if ovid/mem.Eq(t.name, "handle") && ovid/parse.FindDecl(t.pkg.fs, "main") == 0 as *ovid/parse.Decl {
+      return Fail(io, "bad_name", "handle is the entry point (the package has no main) and cannot be renamed")
+    }
+  }
+  var r *Ren = ovid/io.Alloc(io, sizeof(Ren)) as *Ren
+  r.io = io
+  r.m = m
+  r.t = t
+  r.to = to
+  if CheckCollision(r) {
+    return 1
+  }
+  NumberFiles(m)
+  var edits i64 = 0
+  var declFile *ovid/parse.File = 0 as *ovid/parse.File
+  var declTok bytes = bytes(0, 0)
+  if t.kind == T_VAR {
+    declFile = t.own.file
+    declTok = t.vn.name
+    if t.vn.op == ovid/parse.OP_VAR2 && ovid/mem.Eq(t.name, t.vn.name2) {
+      declTok = t.vn.name2
+    }
+  } else {
+    declFile = t.d.file
+    declTok = t.d.name
+  }
+  var res i64 = AddSplice(r, declFile, declTok)
+  if res < 0 {
+    return Fail(io, "std", "declaration is in a shipped package")
+  }
+  edits = edits + res
+  var refs i64 = 0
+  var u *ovid/parse.Use = m.uses
+  while u != 0 as *ovid/parse.Use {
+    if Hits(t, u) {
+      refs = refs + 1
+      res = AddSplice(r, UseFile(u), u.tok)
+      if res < 0 {
+        return Fail(io, "std", "a use sits in a shipped package")
+      }
+      edits = edits + res
+    }
+    u = u.next
+  }
+  var doc bool = false
+  var docTok bytes = DocNameTok(t, t.name)
+  if len(docTok) > 0 {
+    res = AddSplice(r, t.d.file, docTok)
+    if res > 0 {
+      doc = true
+      edits = edits + 1
+    }
+  }
+  var changes *ChangedFile = BuildChanges(io, r.sps, to)
+  if changes == 0 as *ChangedFile {
+    return Fail(io, "overlap", "overlapping edits in one file")
+  }
+  var cf *ChangedFile = changes
+  while cf != 0 as *ChangedFile {
+    cf.file.src = cf.newSrc
+    cf = cf.next
+  }
+  var nm *ovid/parse.Mod = ovid/parse.Reload(m)
+  cf = changes
+  while cf != 0 as *ChangedFile {
+    cf.file.src = cf.oldSrc
+    cf = cf.next
+  }
+  if nm.nerr != 0 {
+    return Fail(io, "syntax", "rename produced syntax errors; nothing was written")
+  }
+  var afterErrs i64 = ovid/check.RunMode(io, nm, false, true)
+  if afterErrs > beforeErrs {
+    return Fail(io, "check", "the change leaves check errors; nothing was written")
+  }
+  var rev i64 = ovid/parse.Revision(nm)
+  if !a.dryRun {
+    cf = changes
+    while cf != 0 as *ChangedFile {
+      var now bytes, re i64 = ovid/io.ReadFile(io, cf.file.disp)
+      if re != 0 || !ovid/mem.Eq(now, cf.oldSrc) {
+        return Fail(io, "stale", "file changed on disk while rename ran; nothing was written")
+      }
+      cf = cf.next
+    }
+    cf = changes
+    while cf != 0 as *ChangedFile {
+      if ovid/io.WriteFileAtomic(io, cf.file.disp, cf.newSrc, 420) != 0 {
+        return Fail(io, "write", cf.file.rel)
+      }
+      cf = cf.next
+    }
+  }
+  var fb *ovid/mem.Buf = ovid/mem.New(io, 256)
+  WTarget(io, fb, t)
+  var fromId bytes = bytes(fb.data, fb.len)
+  var qb *ovid/mem.Buf = ovid/mem.New(io, 1024)
+  ovid/mem.WBytes(io, qb, "{\"ok\":true,\"written\":")
+  if !a.dryRun {
+    ovid/mem.WBytes(io, qb, "true")
+  } else {
+    ovid/mem.WBytes(io, qb, "false")
+  }
+  ovid/mem.WBytes(io, qb, ",\"from\":")
+  ovid/parse.WStr(io, qb, fromId)
+  ovid/mem.WBytes(io, qb, ",\"to\":")
+  ovid/parse.WStr(io, qb, to)
+  ovid/mem.WBytes(io, qb, ",\"id\":")
+  if t.kind != T_VAR && len(fromId) > len(t.name) && ovid/mem.Eq(bytes((ptr(fromId) + len(fromId)) - len(t.name), len(t.name)), t.name) {
+    var nb *ovid/mem.Buf = ovid/mem.New(io, len(fromId) + len(to))
+    ovid/mem.WBytes(io, nb, bytes(ptr(fromId), len(fromId) - len(t.name)))
+    ovid/mem.WBytes(io, nb, to)
+    ovid/parse.WStr(io, qb, bytes(nb.data, nb.len))
+  } else {
+    ovid/parse.WStr(io, qb, fromId)
+  }
+  ovid/mem.WBytes(io, qb, ",\"edits\":")
+  ovid/parse.WInt(io, qb, edits)
+  ovid/mem.WBytes(io, qb, ",\"refs\":")
+  ovid/parse.WInt(io, qb, refs)
+  ovid/mem.WBytes(io, qb, ",\"doc\":")
+  if doc {
+    ovid/mem.WBytes(io, qb, "true")
+  } else {
+    ovid/mem.WBytes(io, qb, "false")
+  }
+  ovid/mem.WBytes(io, qb, ",\"files\":[")
+  cf = changes
+  var first bool = true
+  while cf != 0 as *ChangedFile {
+    if !first {
+      ovid/mem.WByte(io, qb, 44)
+    }
+    first = false
+    ovid/parse.WStr(io, qb, cf.file.rel)
+    cf = cf.next
+  }
+  ovid/mem.WBytes(io, qb, "],\"check_ok\":")
+  if afterErrs == 0 {
+    ovid/mem.WBytes(io, qb, "true")
+  } else {
+    ovid/mem.WBytes(io, qb, "false")
+  }
+  ovid/mem.WBytes(io, qb, ",\"errors\":")
+  ovid/parse.WInt(io, qb, afterErrs)
+  ovid/mem.WBytes(io, qb, ",\"errors_before\":")
+  ovid/parse.WInt(io, qb, beforeErrs)
+  ovid/mem.WBytes(io, qb, ",\"revision\":\"")
+  ovid/mem.WBytes(io, qb, bytes(rev, 16))
+  ovid/mem.WBytes(io, qb, bytes(strptr("\"}\n"), 3))
+  ovid/io.Print(io, bytes(qb.data, qb.len))
+  return 0
+}
+
+// CmdRename implements `ovid rename <id|name> <new> [dir] [--name N] [--dry-run] [--std dir]`.
+func CmdRename(io *ovid/io.Cap) i64 {
+  var a *Args = ParseArgs(io, CMD_RENAME)
+  if a.bad != 0 {
+    return a.bad
+  }
+  if a.q == 0 || a.to == 0 {
+    return Usage(io, "rename needs <id|name> and <new>")
+  }
+  var to bytes = bytes(a.to, ovid/io.CLen(a.to))
+  if !IsIdent(to) || IsKeyword(io, to) {
+    return Fail(io, "bad_name", "not a usable identifier")
+  }
+  var modPath i64 = Join(io, bytes(a.dir, ovid/io.CLen(a.dir)), "ovid.mod")
+  var lf *ovid/io.File, le i64 = ovid/io.Open(io, bytes(modPath, ovid/io.CLen(modPath)), ovid/io.O_RDONLY, 0)
+  if le != 0 {
+    return DoRename(io, a, to)
+  }
+  var fe i64 = ovid/io.Flock(io, lf, ovid/io.FLOCK_EX)
+  if fe != 0 {
+    ovid/io.Close(lf)
+    return Fail(io, "lock", "flock")
+  }
+  var rc i64 = DoRename(io, a, to)
+  ovid/io.Flock(io, lf, ovid/io.FLOCK_UN)
+  ovid/io.Close(lf)
+  return rc
+}

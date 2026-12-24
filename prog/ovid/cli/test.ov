@@ -219,7 +219,7 @@ func RunOneTest(io *ovid/io.Cap, bin bytes, idx i64, t *TestItem, scratch i64) i
 
 // CmdTest implements `ovid test [dir] [--run substr] [--list] [--std dir]`.
 func CmdTest(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, false, false, true)
+  var a *Args = ParseArgs(io, CMD_TEST)
   if a.bad != 0 {
     return a.bad
   }

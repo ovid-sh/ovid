@@ -649,22 +649,11 @@ func NameFail(io *ovid/io.Cap, t *Target, own bytes, second bytes) i64 {
   return Fail(io, "not_found", ovid/mem.Bytes(nb))
 }
 
-// CmdRefs prints every use of the named decl, grouped under the file and
-// decl each use is in, then the JSON last line the Go toolchain's refs
-// prints.
-func CmdRefs(io *ovid/io.Cap) i64 {
-  var a *Args = ParseArgs(io, false, true, false)
-  if a.bad != 0 {
-    return a.bad
-  }
-  if a.q == 0 {
-    return Usage(io, "refs needs an id or name")
-  }
-  var m *ovid/parse.Mod = LoadArgs(io, a, false)
-  if m == 0 as *ovid/parse.Mod {
-    return 1
-  }
-  ovid/check.RunMode(io, m, false, true)
+// ResolveTarget finds the single declaration or var statement named by a.q
+// in m, validates --name when given, and returns Target with t.name populated,
+// or nil after printing a JSON error line.
+func ResolveTarget(io *ovid/io.Cap, m *ovid/parse.Mod, a *Args) *Target {
+  var z i64 = 0
   var t *Target = ovid/io.Alloc(io, sizeof(Target)) as *Target
   var qn i64 = ovid/io.CLen(a.q)
   ByID(m, t, bytes(a.q, qn))
@@ -672,10 +661,12 @@ func CmdRefs(io *ovid/io.Cap) i64 {
     ByName(m, t, bytes(a.q, qn))
   }
   if t.nmatch == 0 {
-    return Fail(io, "not_found", "no declaration named that")
+    Fail(io, "not_found", "no declaration named that")
+    return z as *Target
   }
   if t.nmatch > 1 {
-    return Fail(io, "ambiguous", "several declarations have that name; use a full id")
+    Fail(io, "ambiguous", "several declarations have that name; use a full id")
+    return z as *Target
   }
   // A duplicated id is refused before a kind refs cannot follow, as the
   // Go refs resolves the id before it looks at the kind.
@@ -693,10 +684,12 @@ func CmdRefs(io *ovid/io.Cap) i64 {
     ovid/mem.WBytes(io, ab, " names ")
     ovid/parse.WInt(io, ab, copies)
     ovid/mem.WBytes(io, ab, " nodes (check reports the duplicate)")
-    return Fail(io, "ambiguous_id", bytes(ab.data, ab.len))
+    Fail(io, "ambiguous_id", bytes(ab.data, ab.len))
+    return z as *Target
   }
   if t.bad != 0 as *ovid/mem.Buf {
-    return Fail(io, "unsupported", bytes(t.bad.data, t.bad.len))
+    Fail(io, "unsupported", bytes(t.bad.data, t.bad.len))
+    return z as *Target
   }
   // --name: one of a var2's two locals, which it must be given; for any
   // other target its own name.
@@ -728,9 +721,11 @@ func CmdRefs(io *ovid/io.Cap) i64 {
       var db *ovid/mem.Buf = ovid/mem.New(io, 256)
       WTarget(io, db, t)
       ovid/mem.WBytes(io, db, " declares no local, only discards")
-      return Fail(io, "not_found", ovid/mem.Bytes(db))
+      Fail(io, "not_found", ovid/mem.Bytes(db))
+      return z as *Target
     } else if len(t.name) != 0 && !ovid/mem.Eq(t.name, l1) && (len(l2) == 0 || !ovid/mem.Eq(t.name, l2)) {
-      return NameFail(io, t, l1, l2)
+      NameFail(io, t, l1, l2)
+      return z as *Target
     }
     if len(t.name) == 0 {
       var nb *ovid/mem.Buf = ovid/mem.New(io, 256)
@@ -743,10 +738,37 @@ func CmdRefs(io *ovid/io.Cap) i64 {
       ovid/mem.WBytes(io, nb, t.vn.name)
       ovid/mem.WBytes(io, nb, " or --name ")
       ovid/mem.WBytes(io, nb, t.vn.name2)
-      return Fail(io, "unsupported", ovid/mem.Bytes(nb))
+      Fail(io, "unsupported", ovid/mem.Bytes(nb))
+      return z as *Target
     }
   } else if len(t.name) != 0 && !ovid/mem.Eq(t.name, own) {
-    return NameFail(io, t, own, "")
+    NameFail(io, t, own, "")
+    return z as *Target
+  } else if len(t.name) == 0 {
+    t.name = own
+  }
+  return t
+}
+
+// CmdRefs prints every use of the named decl, grouped under the file and
+// decl each use is in, then the JSON last line the Go toolchain's refs
+// prints.
+func CmdRefs(io *ovid/io.Cap) i64 {
+  var a *Args = ParseArgs(io, CMD_REFS)
+  if a.bad != 0 {
+    return a.bad
+  }
+  if a.q == 0 {
+    return Usage(io, "refs needs an id or name")
+  }
+  var m *ovid/parse.Mod = LoadArgs(io, a, false)
+  if m == 0 as *ovid/parse.Mod {
+    return 1
+  }
+  ovid/check.RunMode(io, m, false, true)
+  var t *Target = ResolveTarget(io, m, a)
+  if t == 0 as *Target {
+    return 1
   }
   // The uses of t as (key, use) pairs, sorted by file and position.
   NumberFiles(m)

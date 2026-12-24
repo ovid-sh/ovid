@@ -25,7 +25,7 @@ import (
 // It has room above the current size so that ordinary work on prog/ does
 // not trip it; a jump past it should be a decision. When raising it, update
 // the size the README states.
-const selfHostBudget = 195_000
+const selfHostBudget = 205_000
 
 // TestSelfHostSize fails when the self-hosted compiler outgrows its budget.
 func TestSelfHostSize(t *testing.T) {
