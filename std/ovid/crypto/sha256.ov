@@ -1,0 +1,246 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// ConstEq compares a and b in constant time across their content when lengths match.
+// @ensures len(a) == len(b) || !result
+func ConstEq(a bytes, b bytes) bool {
+  if len(a) != len(b) {
+    return false
+  }
+  var diff i64 = 0
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(a)
+  while i < len(a) {
+    diff = diff | (a[i] ^ b[i])
+    i = i + 1
+  }
+  return diff == 0
+}
+
+func shaAdd32(a i64, b i64) i64 {
+  return wadd(a, b) & 0xFFFFFFFF
+}
+
+func shaLoadBE(p i64) i64 {
+  var b0 i64 = load8(p)
+  var b1 i64 = load8(p + 1)
+  var b2 i64 = load8(p + 2)
+  var b3 i64 = load8(p + 3)
+  return (((b0 << 24) | (b1 << 16)) | ((b2 << 8) | b3)) & 0xFFFFFFFF
+}
+
+func shaStoreBE(p i64, v i64) i64 {
+  store8(p, (v >> 24) & 255)
+  store8(p + 1, (v >> 16) & 255)
+  store8(p + 2, (v >> 8) & 255)
+  store8(p + 3, v & 255)
+  return 0
+}
+
+func shaHexDig(c i64) i64 {
+  if c >= 48 && c <= 57 {
+    return c - 48
+  }
+  if c >= 97 && c <= 102 {
+    return (c - 97) + 10
+  }
+  return 0
+}
+
+func shaKWord(i i64) i64 {
+  var p i64 = strptr("428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2")
+  var o i64 = i * 8
+  var v i64 = 0
+  var k i64 = 0
+  while k < 8 {
+    v = (v * 16) + shaHexDig(load8((p + o) + k))
+    k = k + 1
+  }
+  return v & 0xFFFFFFFF
+}
+
+func shaBlock(h i64, chunk i64, w i64, k i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    store64(w + (i * 8), shaLoadBE(chunk + (i * 4)))
+    i = i + 1
+  }
+  while i < 64 {
+    var x i64 = load64(w + ((i - 15) * 8))
+    var y i64 = load64(w + ((i - 2) * 8))
+    var s0 i64 = ((((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14))) ^ (x >> 3)) & 0xFFFFFFFF
+    var s1 i64 = ((((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13))) ^ (y >> 10)) & 0xFFFFFFFF
+    store64(w + (i * 8), (((load64(w + ((i - 16) * 8)) + s0) + load64(w + ((i - 7) * 8))) + s1) & 0xFFFFFFFF)
+    i = i + 1
+  }
+  var a i64 = load64(h + 0)
+  var b i64 = load64(h + 8)
+  var c i64 = load64(h + 16)
+  var d i64 = load64(h + 24)
+  var e i64 = load64(h + 32)
+  var f i64 = load64(h + 40)
+  var g i64 = load64(h + 48)
+  var hh i64 = load64(h + 56)
+  i = 0
+  while i < 64 {
+    var sig1 i64 = ((((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21))) ^ ((e >> 25) | (e << 7))) & 0xFFFFFFFF
+    var ch i64 = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+    var t1 i64 = (((hh + sig1) + ch) + load64(k + (i * 8))) + load64(w + (i * 8))
+    var sig0 i64 = ((((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19))) ^ ((a >> 22) | (a << 10))) & 0xFFFFFFFF
+    var maj i64 = ((a & b) ^ (a & c)) ^ (b & c)
+    hh = g
+    g = f
+    f = e
+    e = (d + t1) & 0xFFFFFFFF
+    d = c
+    c = b
+    b = a
+    a = (t1 + (sig0 + maj)) & 0xFFFFFFFF
+    i = i + 1
+  }
+  store64(h + 0, shaAdd32(load64(h + 0), a))
+  store64(h + 8, shaAdd32(load64(h + 8), b))
+  store64(h + 16, shaAdd32(load64(h + 16), c))
+  store64(h + 24, shaAdd32(load64(h + 24), d))
+  store64(h + 32, shaAdd32(load64(h + 32), e))
+  store64(h + 40, shaAdd32(load64(h + 40), f))
+  store64(h + 48, shaAdd32(load64(h + 48), g))
+  store64(h + 56, shaAdd32(load64(h + 56), hh))
+  return 0
+}
+
+// SHA256 returns the 32-byte FIPS 180-4 SHA-256 digest of data.
+func SHA256(io *ovid/io.Cap, data bytes) bytes {
+  var h i64 = ovid/io.Alloc(io, 64)
+  var w i64 = ovid/io.Alloc(io, 512)
+  var pad i64 = ovid/io.Alloc(io, 128)
+  var k i64 = ovid/io.Alloc(io, 512)
+  var ki i64 = 0
+  while ki < 64 {
+    store64(k + (ki * 8), shaKWord(ki))
+    ki = ki + 1
+  }
+  store64(h + 0, 0x6a09e667)
+  store64(h + 8, 0xbb67ae85)
+  store64(h + 16, 0x3c6ef372)
+  store64(h + 24, 0xa54ff53a)
+  store64(h + 32, 0x510e527f)
+  store64(h + 40, 0x9b05688c)
+  store64(h + 48, 0x1f83d9ab)
+  store64(h + 56, 0x5be0cd19)
+  var off i64 = 0
+  while (off + 64) <= len(data) {
+    shaBlock(h, ptr(data) + off, w, k)
+    off = off + 64
+  }
+  var tlen i64 = len(data) - off
+  ovid/mem.CopyN(pad, ptr(data) + off, tlen)
+  store8(pad + tlen, 128)
+  tlen = tlen + 1
+  if tlen > 56 {
+    while tlen < 64 {
+      store8(pad + tlen, 0)
+      tlen = tlen + 1
+    }
+    shaBlock(h, pad, w, k)
+    tlen = 0
+  }
+  while tlen < 56 {
+    store8(pad + tlen, 0)
+    tlen = tlen + 1
+  }
+  var bits i64 = len(data) * 8
+  var bi i64 = 7
+  while bi >= 0 {
+    store8((pad + 56) + bi, bits & 255)
+    bits = bits >> 8
+    bi = bi - 1
+  }
+  shaBlock(h, pad, w, k)
+  var out bytes = ovid/io.AllocBytes(io, 32)
+  var oi i64 = 0
+  while oi < 8 {
+    shaStoreBE(ptr(out) + (oi * 4), load64(h + (oi * 8)))
+    oi = oi + 1
+  }
+  return out
+}
+
+func hexNibble(v i64) i64 {
+  if v < 10 {
+    return 48 + v
+  }
+  return 87 + v
+}
+
+// SHA256Hex returns the 64-byte lowercase hexadecimal SHA-256 digest of data.
+func SHA256Hex(io *ovid/io.Cap, data bytes) bytes {
+  var sum bytes = SHA256(io, data)
+  var out bytes = ovid/io.AllocBytes(io, 64)
+  var i i64 = 0
+  while i < 32 {
+    var b i64 = sum[i]
+    store8(ptr(out) + (i * 2), hexNibble(b >> 4))
+    store8(ptr(out) + (i * 2) + 1, hexNibble(b & 15))
+    i = i + 1
+  }
+  return out
+}
+
+// HMACSHA256 computes the 32-byte RFC 2104 / RFC 4231 HMAC-SHA256 of msg under key.
+func HMACSHA256(io *ovid/io.Cap, key bytes, msg bytes) bytes {
+  var k bytes = key
+  if len(k) > 64 {
+    k = SHA256(io, k)
+  }
+  var inner bytes = ovid/io.AllocBytes(io, 64 + len(msg))
+  var outer bytes = ovid/io.AllocBytes(io, 96)
+  var i i64 = 0
+  while i < 64 {
+    var kb i64 = 0
+    if i < len(k) {
+      kb = k[i]
+    }
+    store8(ptr(inner) + i, kb ^ 0x36)
+    store8(ptr(outer) + i, kb ^ 0x5c)
+    i = i + 1
+  }
+  ovid/mem.CopyN(ptr(inner) + 64, ptr(msg), len(msg))
+  var ih bytes = SHA256(io, inner)
+  ovid/mem.CopyN(ptr(outer) + 64, ptr(ih), 32)
+  return SHA256(io, outer)
+}
+
+// HKDFExtract computes the 32-byte RFC 5869 Extract pseudorandom key from salt and ikm.
+func HKDFExtract(io *ovid/io.Cap, salt bytes, ikm bytes) bytes {
+  var s bytes = salt
+  if len(s) == 0 {
+    s = ovid/io.AllocBytes(io, 32)
+  }
+  return HMACSHA256(io, s, ikm)
+}
+
+// HKDFExpand derives outLen bytes using RFC 5869 Expand under PRK and info (0 <= outLen <= 8160).
+func HKDFExpand(io *ovid/io.Cap, prk bytes, info bytes, outLen i64) (bytes, i64) {
+  if len(prk) < 32 || outLen < 0 || outLen > 8160 {
+    return prk[0:0], -1
+  }
+  if outLen == 0 {
+    return ovid/io.AllocBytes(io, 0), 0
+  }
+  var okm *ovid/mem.Buf = ovid/mem.New(io, outLen + 32)
+  var prev bytes = prk[0:0]
+  var ctr i64 = 1
+  while okm.len < outLen {
+    var in bytes = ovid/io.AllocBytes(io, len(prev) + len(info) + 1)
+    ovid/mem.CopyN(ptr(in), ptr(prev), len(prev))
+    ovid/mem.CopyN(ptr(in) + len(prev), ptr(info), len(info))
+    store8(ptr(in) + len(prev) + len(info), ctr)
+    prev = HMACSHA256(io, prk, in)
+    ovid/mem.WBytes(io, okm, prev)
+    ctr = ctr + 1
+  }
+  return ovid/mem.Bytes(okm)[0:outLen], 0
+}

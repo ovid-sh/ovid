@@ -1,0 +1,321 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// ChaCha20Poly1305 holds a 256-bit AEAD key and associated authenticated data.
+// Every Seal/Open call requires an explicit 12-byte nonce.
+type ChaCha20Poly1305 struct {
+  key bytes
+  aad bytes
+}
+
+// NewChaCha20Poly1305 validates key (must be 32 bytes) and returns an AEAD instance.
+func NewChaCha20Poly1305(io *ovid/io.Cap, key bytes) (*ChaCha20Poly1305, i64) {
+  if len(key) != 32 {
+    return 0 as *ChaCha20Poly1305, -1
+  }
+  var k bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(k, key)
+  var a *ChaCha20Poly1305 = ovid/io.Alloc(io, sizeof(ChaCha20Poly1305)) as *ChaCha20Poly1305
+  a.key = k
+  a.aad = k[0:0]
+  return a, 0
+}
+
+// WithAAD returns a copy of a bound to associated data aad.
+// @requires a != 0 as *ChaCha20Poly1305
+func WithAAD(io *ovid/io.Cap, a *ChaCha20Poly1305, aad bytes) *ChaCha20Poly1305 {
+  var na *ChaCha20Poly1305 = ovid/io.Alloc(io, sizeof(ChaCha20Poly1305)) as *ChaCha20Poly1305
+  na.key = a.key
+  var ad bytes = ovid/io.AllocBytes(io, len(aad))
+  ovid/mem.Copy(ad, aad)
+  na.aad = ad
+  return na
+}
+
+func loadLE32(p i64) i64 {
+  var b0 i64 = load8(p)
+  var b1 i64 = load8(p + 1)
+  var b2 i64 = load8(p + 2)
+  var b3 i64 = load8(p + 3)
+  return (((b3 << 24) | (b2 << 16)) | ((b1 << 8) | b0)) & 0xFFFFFFFF
+}
+
+func storeLE32(p i64, v i64) i64 {
+  store8(p, v & 255)
+  store8(p + 1, (v >> 8) & 255)
+  store8(p + 2, (v >> 16) & 255)
+  store8(p + 3, (v >> 24) & 255)
+  return 0
+}
+
+func storeLE64(p i64, v i64) i64 {
+  storeLE32(p, v & 0xFFFFFFFF)
+  storeLE32(p + 4, (v >> 32) & 0xFFFFFFFF)
+  return 0
+}
+
+func rotl32(x i64, n i64) i64 {
+  return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+}
+
+func qr(st i64, ai i64, bi i64, ci i64, di i64) i64 {
+  var a i64 = load64(st + (ai * 8))
+  var b i64 = load64(st + (bi * 8))
+  var c i64 = load64(st + (ci * 8))
+  var d i64 = load64(st + (di * 8))
+
+  a = (a + b) & 0xFFFFFFFF
+  d = rotl32(d ^ a, 16)
+  c = (c + d) & 0xFFFFFFFF
+  b = rotl32(b ^ c, 12)
+  a = (a + b) & 0xFFFFFFFF
+  d = rotl32(d ^ a, 8)
+  c = (c + d) & 0xFFFFFFFF
+  b = rotl32(b ^ c, 7)
+
+  store64(st + (ai * 8), a)
+  store64(st + (bi * 8), b)
+  store64(st + (ci * 8), c)
+  store64(st + (di * 8), d)
+  return 0
+}
+
+func chacha20Block(io *ovid/io.Cap, a *ChaCha20Poly1305, nonce bytes, counter i64) bytes {
+  var init i64 = ovid/io.Alloc(io, 128)
+  var st i64 = ovid/io.Alloc(io, 128)
+  store64(init + 0, 0x61707865)
+  store64(init + 8, 0x3320646e)
+  store64(init + 16, 0x79622d32)
+  store64(init + 24, 0x6b206574)
+  var i i64 = 0
+  while i < 8 {
+    store64(init + ((4 + i) * 8), loadLE32(ptr(a.key) + (i * 4)))
+    i = i + 1
+  }
+  store64(init + 96, counter & 0xFFFFFFFF)
+  store64(init + 104, loadLE32(ptr(nonce) + 0))
+  store64(init + 112, loadLE32(ptr(nonce) + 4))
+  store64(init + 120, loadLE32(ptr(nonce) + 8))
+  i = 0
+  while i < 16 {
+    store64(st + (i * 8), load64(init + (i * 8)))
+    i = i + 1
+  }
+  var r i64 = 0
+  while r < 10 {
+    qr(st, 0, 4, 8, 12)
+    qr(st, 1, 5, 9, 13)
+    qr(st, 2, 6, 10, 14)
+    qr(st, 3, 7, 11, 15)
+    qr(st, 0, 5, 10, 15)
+    qr(st, 1, 6, 11, 12)
+    qr(st, 2, 7, 8, 13)
+    qr(st, 3, 4, 9, 14)
+    r = r + 1
+  }
+  var out bytes = ovid/io.AllocBytes(io, 64)
+  i = 0
+  while i < 16 {
+    storeLE32(ptr(out) + (i * 4), (load64(st + (i * 8)) + load64(init + (i * 8))) & 0xFFFFFFFF)
+    i = i + 1
+  }
+  return out
+}
+
+func chacha20XOR(io *ovid/io.Cap, a *ChaCha20Poly1305, nonce bytes, src bytes) bytes {
+  var n i64 = len(src)
+  var out bytes = ovid/io.AllocBytes(io, n)
+  var off i64 = 0
+  var ctr i64 = 1
+  while off < n {
+    var blk bytes = chacha20Block(io, a, nonce, ctr)
+    var take i64 = n - off
+    if take > 64 {
+      take = 64
+    }
+    var i i64 = 0
+    while i < take {
+      store8(ptr(out) + off + i, src[off + i] ^ blk[i])
+      i = i + 1
+    }
+    off = off + take
+    ctr = ctr + 1
+  }
+  return out
+}
+
+// poly1305MAC computes RFC 8439 §2.5 Poly1305 using 5x26-bit Donna limbs to avoid signed overflow.
+func poly1305MAC(io *ovid/io.Cap, otk bytes, msg bytes) bytes {
+  var r0 i64 = loadLE32(ptr(otk) + 0) & 0x03ffffff
+  var r1 i64 = (loadLE32(ptr(otk) + 3) >> 2) & 0x03ffff03
+  var r2 i64 = (loadLE32(ptr(otk) + 6) >> 4) & 0x03ffc0ff
+  var r3 i64 = (loadLE32(ptr(otk) + 9) >> 6) & 0x03f03fff
+  var r4 i64 = (loadLE32(ptr(otk) + 12) >> 8) & 0x000fffff
+
+  var s1 i64 = r1 * 5
+  var s2 i64 = r2 * 5
+  var s3 i64 = r3 * 5
+  var s4 i64 = r4 * 5
+
+  var h0 i64 = 0
+  var h1 i64 = 0
+  var h2 i64 = 0
+  var h3 i64 = 0
+  var h4 i64 = 0
+
+  var scratch bytes = ovid/io.AllocBytes(io, 16)
+  var pos i64 = 0
+  var n i64 = len(msg)
+  while pos < n {
+    var rem i64 = n - pos
+    var bp i64 = ptr(msg) + pos
+    var hibit i64 = 1 << 24
+    if rem < 16 {
+      var zi i64 = 0
+      while zi < 16 {
+        store8(ptr(scratch) + zi, 0)
+        zi = zi + 1
+      }
+      ovid/mem.CopyN(ptr(scratch), ptr(msg) + pos, rem)
+      store8(ptr(scratch) + rem, 1)
+      bp = ptr(scratch)
+      hibit = 0
+      pos = n
+    } else {
+      pos = pos + 16
+    }
+
+    h0 = h0 + (loadLE32(bp + 0) & 0x03ffffff)
+    h1 = h1 + ((loadLE32(bp + 3) >> 2) & 0x03ffffff)
+    h2 = h2 + ((loadLE32(bp + 6) >> 4) & 0x03ffffff)
+    h3 = h3 + ((loadLE32(bp + 9) >> 6) & 0x03ffffff)
+    h4 = h4 + (((loadLE32(bp + 12) >> 8) & 0x03ffffff) | hibit)
+
+    var d0 i64 = ((((h0 * r0) + (h1 * s4)) + (h2 * s3)) + (h3 * s2)) + (h4 * s1)
+    var d1 i64 = ((((h0 * r1) + (h1 * r0)) + (h2 * s4)) + (h3 * s3)) + (h4 * s2)
+    var d2 i64 = ((((h0 * r2) + (h1 * r1)) + (h2 * r0)) + (h3 * s4)) + (h4 * s3)
+    var d3 i64 = ((((h0 * r3) + (h1 * r2)) + (h2 * r1)) + (h3 * r0)) + (h4 * s4)
+    var d4 i64 = ((((h0 * r4) + (h1 * r3)) + (h2 * r2)) + (h3 * r1)) + (h4 * r0)
+
+    var c i64 = d0 >> 26
+    h0 = d0 & 0x03ffffff
+    d1 = d1 + c
+    c = d1 >> 26
+    h1 = d1 & 0x03ffffff
+    d2 = d2 + c
+    c = d2 >> 26
+    h2 = d2 & 0x03ffffff
+    d3 = d3 + c
+    c = d3 >> 26
+    h3 = d3 & 0x03ffffff
+    d4 = d4 + c
+    c = d4 >> 26
+    h4 = d4 & 0x03ffffff
+    h0 = h0 + (c * 5)
+    c = h0 >> 26
+    h0 = h0 & 0x03ffffff
+    h1 = h1 + c
+  }
+
+  var fc i64 = h1 >> 26
+  h1 = h1 & 0x03ffffff
+  h2 = h2 + fc
+  fc = h2 >> 26
+  h2 = h2 & 0x03ffffff
+  h3 = h3 + fc
+  fc = h3 >> 26
+  h3 = h3 & 0x03ffffff
+  h4 = h4 + fc
+  fc = h4 >> 26
+  h4 = h4 & 0x03ffffff
+  h0 = h0 + (fc * 5)
+  fc = h0 >> 26
+  h0 = h0 & 0x03ffffff
+  h1 = h1 + fc
+
+  var g0 i64 = h0 + 5
+  fc = g0 >> 26
+  g0 = g0 & 0x03ffffff
+  var g1 i64 = h1 + fc
+  fc = g1 >> 26
+  g1 = g1 & 0x03ffffff
+  var g2 i64 = h2 + fc
+  fc = g2 >> 26
+  g2 = g2 & 0x03ffffff
+  var g3 i64 = h3 + fc
+  fc = g3 >> 26
+  g3 = g3 & 0x03ffffff
+  var g4 i64 = (h4 + fc) - (1 << 26)
+
+  var mask i64 = g4 >> 63
+  var nmask i64 = mask ^ -1
+  h0 = (h0 & mask) | (g0 & nmask)
+  h1 = (h1 & mask) | (g1 & nmask)
+  h2 = (h2 & mask) | (g2 & nmask)
+  h3 = (h3 & mask) | (g3 & nmask)
+  h4 = (h4 & mask) | (g4 & nmask)
+
+  var w0 i64 = (h0 | (h1 << 26)) & 0xFFFFFFFF
+  var w1 i64 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF
+  var w2 i64 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF
+  var w3 i64 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF
+
+  var f0 i64 = w0 + loadLE32(ptr(otk) + 16)
+  var f1 i64 = (w1 + loadLE32(ptr(otk) + 20)) + (f0 >> 32)
+  var f2 i64 = (w2 + loadLE32(ptr(otk) + 24)) + (f1 >> 32)
+  var f3 i64 = (w3 + loadLE32(ptr(otk) + 28)) + (f2 >> 32)
+
+  var tag bytes = ovid/io.AllocBytes(io, 16)
+  storeLE32(ptr(tag) + 0, f0 & 0xFFFFFFFF)
+  storeLE32(ptr(tag) + 4, f1 & 0xFFFFFFFF)
+  storeLE32(ptr(tag) + 8, f2 & 0xFFFFFFFF)
+  storeLE32(ptr(tag) + 12, f3 & 0xFFFFFFFF)
+  return tag
+}
+
+func buildAEADMacData(io *ovid/io.Cap, aad bytes, ct bytes) bytes {
+  var aadPad i64 = (16 - (len(aad) % 16)) % 16
+  var ctPad i64 = (16 - (len(ct) % 16)) % 16
+  var total i64 = ((len(aad) + aadPad) + (len(ct) + ctPad)) + 16
+  var out bytes = ovid/io.AllocBytes(io, total)
+  var pos i64 = 0
+  ovid/mem.CopyN(ptr(out) + pos, ptr(aad), len(aad))
+  pos = (pos + len(aad)) + aadPad
+  ovid/mem.CopyN(ptr(out) + pos, ptr(ct), len(ct))
+  pos = (pos + len(ct)) + ctPad
+  storeLE64(ptr(out) + pos, len(aad))
+  storeLE64(ptr(out) + pos + 8, len(ct))
+  return out
+}
+
+// Seal encrypts pt under a and nonce (12 bytes), returning (ciphertext || 16-byte tag, 0) or (empty, -1).
+func Seal(io *ovid/io.Cap, a *ChaCha20Poly1305, nonce bytes, pt bytes) (bytes, i64) {
+  if a == 0 as *ChaCha20Poly1305 || len(nonce) != 12 {
+    return nonce[0:0], -1
+  }
+  var blk0 bytes = chacha20Block(io, a, nonce, 0)
+  var ct bytes = chacha20XOR(io, a, nonce, pt)
+  var tag bytes = poly1305MAC(io, blk0[0:32], buildAEADMacData(io, a.aad, ct))
+  var out bytes = ovid/io.AllocBytes(io, len(ct) + 16)
+  ovid/mem.CopyN(ptr(out), ptr(ct), len(ct))
+  ovid/mem.CopyN(ptr(out) + len(ct), ptr(tag), 16)
+  return out, 0
+}
+
+// Open authenticates sealed (ciphertext || 16-byte tag) under a and nonce before decrypting.
+func Open(io *ovid/io.Cap, a *ChaCha20Poly1305, nonce bytes, sealed bytes) (bytes, i64) {
+  if a == 0 as *ChaCha20Poly1305 || len(nonce) != 12 || len(sealed) < 16 {
+    return nonce[0:0], -1
+  }
+  var ctLen i64 = len(sealed) - 16
+  var ct bytes = sealed[0:ctLen]
+  var tag bytes = sealed[ctLen:len(sealed)]
+  var blk0 bytes = chacha20Block(io, a, nonce, 0)
+  var want bytes = poly1305MAC(io, blk0[0:32], buildAEADMacData(io, a.aad, ct))
+  if !ConstEq(tag, want) {
+    return nonce[0:0], -1
+  }
+  return chacha20XOR(io, a, nonce, ct), 0
+}

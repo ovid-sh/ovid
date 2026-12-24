@@ -36,7 +36,7 @@ itself, a host that reads requests from stdin one after another
 (Content-Length framed), writes each response to stdout, and resets the heap
 between them.
 
-The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), and `ovid/http` (an HTTP handler's request and response, and a host that serves requests over stdin and stdout) ship with
+The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), `ovid/http` (an HTTP handler's request and response, stdio/TCP hosts, and an HTTP/1.1 client), and `ovid/crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305) ship with
 the toolchain (`std/`, embedded in the binary). A module cannot replace them:
 a package of its own with one of those paths is an error (`reserved_path`),
 and `ovid.mod` has no way to name another standard library. Only the shipped
