@@ -638,7 +638,7 @@ func TempType(l *L, n *ovid/parse.Node) i64 {
 // TmpName makes the name t#k of a fresh temp.
 func TmpName(l *L) bytes {
   l.tmp = l.tmp + 1
-  var d i64 = ovid/io.Alloc(l.io, 24)
+  var d i64 = ovid/io.Alloc(l.io, 64)
   store8(d, 116)
   store8(d + 1, 35)
   return bytes(d, 2 + ovid/mem.FormatI64(d + 2, l.tmp))

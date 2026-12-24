@@ -76,6 +76,9 @@ const OP_SHL i64 = 66
 const OP_SHR i64 = 67
 const OP_BREAK i64 = 68
 const OP_CONTINUE i64 = 69
+const OP_WADD i64 = 70
+const OP_WSUB i64 = 71
+const OP_WMUL i64 = 72
 
 // LoadOp, StoreOp, and BswapOp group the memory and byte-order builtins;
 // OpWidth is the width in bits of one of them.
@@ -100,6 +103,11 @@ func BswapOp(op i64) bool {
 // calls, with left and right like the operators. ult gives a bool.
 func UnsignedOp(op i64) bool {
   return op >= OP_USHR && op <= OP_ULT
+}
+
+// WrapOp groups the wrapping arithmetic builtins: wadd, wsub, wmul.
+func WrapOp(op i64) bool {
+  return op >= OP_WADD && op <= OP_WMUL
 }
 
 func OpWidth(op i64) i64 {
@@ -277,13 +285,13 @@ func FuncHash(path bytes, name bytes) i64 {
   var h i64 = 5381
   var i i64 = 0
   while i < len(path) {
-    h = ((h << 5) + h) + load8(ptr(path) + i)
+    h = wadd(wadd(h << 5, h), load8(ptr(path) + i))
     i = i + 1
   }
-  h = ((h << 5) + h) + 46
+  h = wadd(wadd(h << 5, h), 46)
   i = 0
   while i < len(name) {
-    h = ((h << 5) + h) + load8(ptr(name) + i)
+    h = wadd(wadd(h << 5, h), load8(ptr(name) + i))
     i = i + 1
   }
   return h
@@ -1372,6 +1380,12 @@ func Primary0(p *P) *Node {
     uop = OP_UREM
   } else if PeekKw(p, "ult") {
     uop = OP_ULT
+  } else if PeekKw(p, "wadd") {
+    uop = OP_WADD
+  } else if PeekKw(p, "wsub") {
+    uop = OP_WSUB
+  } else if PeekKw(p, "wmul") {
+    uop = OP_WMUL
   }
   if uop != 0 {
     Ident(p)

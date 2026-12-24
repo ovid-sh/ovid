@@ -4,7 +4,7 @@ import ovid/io
 import ovid/mem
 
 func Add(a i64, b i64) i64 {
-  return (a + b) & 0xFFFFFFFF
+  return wadd(a, b) & 0xFFFFFFFF
 }
 
 func LoadBE(p i64) i64 {

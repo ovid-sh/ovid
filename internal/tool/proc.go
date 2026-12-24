@@ -138,18 +138,27 @@ func fatalSignal(s syscall.Signal) bool {
 	return s == syscall.SIGSEGV || s == syscall.SIGBUS || s == syscall.SIGFPE || s == syscall.SIGILL
 }
 
-// crashSite maps a code address to the func or statement compiled there.
-func crashSite(marks []compile.Mark, pc uint64) string {
+// crashMark returns the mark covering pc, if any.
+func crashMark(marks []compile.Mark, pc uint64) (compile.Mark, bool) {
 	base := elf.CodeVAddr()
 	if pc < base || len(marks) == 0 {
-		return ""
+		return compile.Mark{}, false
 	}
 	off := int(pc - base)
 	i := sort.Search(len(marks), func(i int) bool { return marks[i].Off > off }) - 1
 	if i < 0 {
+		return compile.Mark{}, false
+	}
+	return marks[i], true
+}
+
+// crashSite maps a code address to the func or statement compiled there.
+func crashSite(marks []compile.Mark, pc uint64) string {
+	mk, ok := crashMark(marks, pc)
+	if !ok {
 		return ""
 	}
-	return marks[i].ID
+	return mk.ID
 }
 
 // crashStack describes where a traced fault happened, innermost first: the
@@ -189,6 +198,16 @@ func describeCrash(m *module.Module, exe []byte, marks []compile.Mark, pr procRe
 	}
 	if pr.signal == syscall.SIGFPE {
 		r["hint"] = "an integer / or % by zero (or the most negative i64 / -1)"
+	}
+	if pr.signal == syscall.SIGILL {
+		if mk, ok := crashMark(marks, pr.pc); ok {
+			switch mk.Reason {
+			case "overflow":
+				r["hint"] = "signed i64 arithmetic overflow (+, -, *, or unary -)"
+			case "bounds":
+				r["hint"] = "index or slice bound out of range"
+			}
+		}
 	}
 	if h := signalHint(pr.signal); h != "" && confined {
 		r["hint"] = h

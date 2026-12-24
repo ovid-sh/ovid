@@ -282,7 +282,7 @@ func HashStr(s bytes) i64 {
   var h i64 = 5381
   var i i64 = 0
   while i < len(s) {
-    h = ((h << 5) + h) + load8(ptr(s) + i)
+    h = wadd(wadd(h << 5, h), load8(ptr(s) + i))
     i = i + 1
   }
   return h
@@ -819,14 +819,14 @@ func CheckExprIn(c *Ch, n *ovid/parse.Node) i64 {
     }
     return SetI64(c)
   }
-  if ovid/parse.UnsignedOp(op) {
+  if ovid/parse.UnsignedOp(op) || ovid/parse.WrapOp(op) {
     if n.left == 0 as *ovid/parse.Node {
       return BuiltinArity(c, n, op == ovid/parse.OP_ULT)
     }
     CheckExpr(c, n.left)
-    NeedI64(c, "unsigned argument 1")
+    NeedI64(c, "argument 1")
     CheckExpr(c, n.right)
-    NeedI64(c, "unsigned argument 2")
+    NeedI64(c, "argument 2")
     if op == ovid/parse.OP_ULT {
       return SetBool(c)
     }

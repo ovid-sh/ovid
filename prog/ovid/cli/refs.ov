@@ -804,7 +804,7 @@ func CmdRefs(io *ovid/io.Cap) i64 {
       off = u.udecl.off
     }
     var line i64 = LineFrom(f, off, out, cur)
-    var tmp i64 = ovid/io.Alloc(io, 32)
+    var tmp i64 = ovid/io.Alloc(io, 64)
     var dn i64 = ovid/mem.FormatI64(tmp, line)
     var pad i64 = 4 - dn
     while pad > 0 {

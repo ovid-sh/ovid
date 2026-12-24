@@ -1,0 +1,390 @@
+package verify
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	"ovid/internal/check"
+	"ovid/internal/module"
+)
+
+func loadTestModule(t *testing.T, files map[string]string) *module.Module {
+	t.Helper()
+	dir := t.TempDir()
+	if _, ok := files["ovid.mod"]; !ok {
+		files["ovid.mod"] = "module demo\nentry demo\n"
+	}
+	for rel, src := range files {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := module.Load(dir)
+	if err != nil {
+		t.Fatalf("module.Load: %v", err)
+	}
+	if len(m.Errors) > 0 {
+		t.Fatalf("syntax errors: %+v", m.Errors)
+	}
+	cr := check.Errors(m.Prog)
+	if len(cr.Issues) > 0 {
+		t.Fatalf("check errors: %+v", cr.Issues)
+	}
+	return m
+}
+
+func verifyMap(t *testing.T, files map[string]string) map[string]FuncResult {
+	t.Helper()
+	m := loadTestModule(t, files)
+	res, err := VerifyModule(m, Options{}, false)
+	if err != nil {
+		t.Fatalf("VerifyModule: %v", err)
+	}
+	out := map[string]FuncResult{}
+	for _, r := range res {
+		b, _ := json.Marshal(r)
+		t.Logf("%s", b)
+		out[r.Func] = r
+	}
+	return out
+}
+
+func TestVerifyParseDec(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+// ParseDecBuggy omits overflow checks completely (like 4/5 Haiku runs in 12-sortn).
+// @ensures err != 0 || result >= 0
+func ParseDecBuggy(s bytes) (i64, i64) {
+  var v i64 = 0
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(s)
+  // @invariant v >= 0
+  while i < len(s) {
+    var c i64 = s[i]
+    if c < 48 || c > 57 {
+      return 0, 1
+    }
+    var d i64 = c - 48
+    v = (v * 10) + d
+    i = i + 1
+  }
+  return v, 0
+}
+
+// ParseDecSubtleBug checks v > MaxInt64/10, missing the last digit 8/9 when v == MaxInt64/10 (Haiku run 1).
+// @ensures err != 0 || result >= 0
+func ParseDecSubtleBug(s bytes) (i64, i64) {
+  var v i64 = 0
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(s)
+  // @invariant v >= 0
+  while i < len(s) {
+    var c i64 = s[i]
+    if c < 48 || c > 57 {
+      return 0, 1
+    }
+    var d i64 = c - 48
+    if v > 922337203685477580 {
+      return 0, 1
+    }
+    v = (v * 10) + d
+    i = i + 1
+  }
+  return v, 0
+}
+
+// ParseDecSafe checks both quotient boundary and last digit <= 7.
+// @ensures err != 0 || result >= 0
+func ParseDecSafe(s bytes) (i64, i64) {
+  var v i64 = 0
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(s)
+  // @invariant v >= 0
+  while i < len(s) {
+    var c i64 = s[i]
+    if c < 48 || c > 57 {
+      return 0, 1
+    }
+    var d i64 = c - 48
+    if v > 922337203685477580 || (v == 922337203685477580 && d > 7) {
+      return 0, 1
+    }
+    v = (v * 10) + d
+    i = i + 1
+  }
+  return v, 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+
+	if r := res["fn:demo.ParseDecBuggy"]; r.Status != "refuted" {
+		t.Fatalf("ParseDecBuggy: want refuted, got %+v", r)
+	}
+	rSubtle := res["fn:demo.ParseDecSubtleBug"]
+	if rSubtle.Status != "refuted" || len(rSubtle.Failures) == 0 || rSubtle.Failures[0].Kind != "overflow" {
+		t.Fatalf("ParseDecSubtleBug: want refuted overflow, got %+v", rSubtle)
+	}
+	if rSubtle.Failures[0].Counterexample["v"] != "922337203685477580" {
+		t.Fatalf("ParseDecSubtleBug: expected v=922337203685477580 counterexample, got %+v", rSubtle.Failures[0].Counterexample)
+	}
+	if r := res["fn:demo.ParseDecSafe"]; r.Status != "proved" {
+		t.Fatalf("ParseDecSafe: want proved, got %+v", r)
+	}
+}
+
+func TestVerifyBinarySearch(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+// BinarySearchBuggy computes (lo + hi) / 2, which overflows when lo + hi > MaxInt64.
+func BinarySearchBuggy(b bytes, target i64) i64 {
+  var lo i64 = 0
+  var hi i64 = len(b)
+  // @invariant 0 <= lo && lo <= hi && hi <= len(b)
+  while lo < hi {
+    var mid i64 = (lo + hi) / 2
+    if b[mid] == target {
+      return mid
+    }
+    if b[mid] < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return -1
+}
+
+// BinarySearchSafe proves no overflow, no bounds failure, and postcondition on found index.
+// @ensures result == -1 || (0 <= result && result < len(b) && b[result] == target)
+func BinarySearchSafe(b bytes, target i64) i64 {
+  var lo i64 = 0
+  var hi i64 = len(b)
+  // @invariant 0 <= lo && lo <= hi && hi <= len(b)
+  while lo < hi {
+    var mid i64 = lo + ((hi - lo) / 2)
+    if b[mid] == target {
+      return mid
+    }
+    if b[mid] < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return -1
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+
+	if r := res["fn:demo.BinarySearchBuggy"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "overflow" {
+		t.Fatalf("BinarySearchBuggy: want refuted overflow, got %+v", r)
+	}
+	if r := res["fn:demo.BinarySearchSafe"]; r.Status != "proved" {
+		t.Fatalf("BinarySearchSafe: want proved, got %+v", r)
+	}
+}
+
+func TestVerifyAbsAndClamp(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+func AbsBuggy(x i64) i64 {
+  if x < 0 {
+    return -x
+  }
+  return x
+}
+
+// @requires x > (-9223372036854775807) - 1
+// @ensures result >= 0
+func AbsSafe(x i64) i64 {
+  if x < 0 {
+    return -x
+  }
+  return x
+}
+
+// @requires lo <= hi
+// @ensures lo <= result && result <= hi
+func Clamp(x i64, lo i64, hi i64) i64 {
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+func BadClampCaller(x i64) i64 {
+  return Clamp(x, 10, 5)
+}
+
+func GoodClampCaller(x i64) i64 {
+  var c i64 = Clamp(x, 0, 100)
+  // @assert 0 <= c && c <= 100
+  return c
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+
+	rAbsBug := res["fn:demo.AbsBuggy"]
+	if rAbsBug.Status != "refuted" || len(rAbsBug.Failures) == 0 || rAbsBug.Failures[0].Counterexample["x"] != "-9223372036854775808" {
+		t.Fatalf("AbsBuggy: want refuted with x=-9223372036854775808, got %+v", rAbsBug)
+	}
+	if r := res["fn:demo.AbsSafe"]; r.Status != "proved" {
+		t.Fatalf("AbsSafe: want proved, got %+v", r)
+	}
+	if r := res["fn:demo.Clamp"]; r.Status != "proved" {
+		t.Fatalf("Clamp: want proved, got %+v", r)
+	}
+	if r := res["fn:demo.BadClampCaller"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "requires" {
+		t.Fatalf("BadClampCaller: want refuted requires, got %+v", r)
+	}
+	if r := res["fn:demo.GoodClampCaller"]; r.Status != "proved" {
+		t.Fatalf("GoodClampCaller: want proved, got %+v", r)
+	}
+}
+
+func TestVerifyTrim(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+// @ensures len(result) >= 0 && len(result) <= len(s)
+// @ensures len(result) == 0 || result[0] != 32
+func Trim(s bytes) bytes {
+  var i i64 = 0
+  // @invariant 0 <= i && i <= len(s)
+  while i < len(s) && s[i] == 32 {
+    i = i + 1
+  }
+  return s[i:len(s)]
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	if r := res["fn:demo.Trim"]; r.Status != "proved" {
+		t.Fatalf("Trim: want proved, got %+v", r)
+	}
+}
+
+func TestVerifyRealOvidCode(t *testing.T) {
+	progDir, err := filepath.Abs("../../prog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := module.LoadBuild(progDir)
+	if err != nil {
+		t.Fatalf("module.LoadBuild(prog): %v", err)
+	}
+	results, err := VerifyModule(m, Options{TimeoutMS: 2000}, true)
+	if err != nil {
+		t.Fatalf("VerifyModule: %v", err)
+	}
+
+	counts := map[string]int{}
+	skipReasons := map[string]int{}
+	var provedFuncs []string
+	var refutedFuncs []FuncResult
+	var totalMS int64
+	byID := map[string]FuncResult{}
+
+	for _, r := range results {
+		counts[r.Status]++
+		totalMS += r.MS
+		byID[r.Func] = r
+		switch r.Status {
+		case "proved":
+			provedFuncs = append(provedFuncs, r.Func)
+		case "refuted":
+			refutedFuncs = append(refutedFuncs, r)
+		case "skipped":
+			skipReasons[r.SkipReason]++
+		}
+	}
+	sort.Strings(provedFuncs)
+	t.Logf("prog/+std/ scan: total=%d proved=%d refuted=%d unknown=%d skipped=%d total_ms=%d",
+		len(results), counts["proved"], counts["refuted"], counts["unknown"], counts["skipped"], totalMS)
+	t.Logf("proved (0 annotations): %v", provedFuncs)
+	for _, rf := range refutedFuncs {
+		b, _ := json.Marshal(rf)
+		t.Logf("refuted in prog/std: %s", b)
+	}
+	type kv struct {
+		k string
+		n int
+	}
+	var reasons []kv
+	for k, n := range skipReasons {
+		reasons = append(reasons, kv{k, n})
+	}
+	sort.Slice(reasons, func(i, j int) bool { return reasons[i].n > reasons[j].n })
+	t.Logf("skip reasons: %+v", reasons)
+
+	for _, id := range []string{"fn:ovid/sha.HexDig", "fn:ovid/sha.Add", "fn:ovid/io.Code", "fn:ovid/io.ErrText", "fn:ovid/io.DirLen"} {
+		if r, ok := byID[id]; !ok || r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v (present=%v)", id, r, ok)
+		}
+	}
+}
+
+func TestVerifyWrapping(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+func WrapAny(a i64, b i64) i64 {
+  var x i64 = wadd(a, b)
+  var y i64 = wsub(x, b)
+  return wmul(y, a)
+}
+
+// @ensures result == -9223372036854775807 - 1
+func WrapAddEdge() i64 {
+  return wadd(9223372036854775807, 1)
+}
+
+// @ensures result == 9223372036854775807
+func WrapSubEdge() i64 {
+  return wsub(-9223372036854775807 - 1, 1)
+}
+
+// @ensures result == -2
+func WrapMulEdge() i64 {
+  return wmul(9223372036854775807, 2)
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	for _, fn := range []string{"fn:demo.WrapAny", "fn:demo.WrapAddEdge", "fn:demo.WrapSubEdge", "fn:demo.WrapMulEdge"} {
+		if r := res[fn]; r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v", fn, r)
+		}
+	}
+}

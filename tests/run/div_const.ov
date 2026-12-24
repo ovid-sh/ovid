@@ -417,7 +417,7 @@ func all(n i64) i64 {
 }
 
 func edge(n i64) i64 {
-  return ((all(n) + all(n + 1)) + all(n - 1)) + all(0 - n)
+  return ((all(n) + all(wadd(n, 1))) + all(wsub(n, 1))) + all(wsub(0, n))
 }
 
 func main(io *ovid/io.Cap) i64 {
@@ -430,7 +430,7 @@ func main(io *ovid/io.Cap) i64 {
   var x i64 = 12345
   var i i64 = 0
   while i < 5000 {
-    x = (x * 6364136223846793005) + 1442695040888963407
+    x = wadd(wmul(x, 6364136223846793005), 1442695040888963407)
     bad = bad + edge(x >> (i % 64))
     i = i + 1
   }
@@ -479,9 +479,9 @@ func main(io *ovid/io.Cap) i64 {
   bad = bad + edge(2147483648)
   bad = bad + edge(2147483648 * 3)
   bad = bad + edge(4611686018427387905)
-  bad = bad + edge(4611686018427387905 * 3)
+  bad = bad + edge(wmul(4611686018427387905, 3))
   bad = bad + edge(9223372036854775807)
-  bad = bad + edge(9223372036854775807 * 3)
+  bad = bad + edge(wmul(9223372036854775807, 3))
   bad = bad + edge((0 - 2))
   bad = bad + edge((0 - 2) * 3)
   bad = bad + edge((0 - 3))

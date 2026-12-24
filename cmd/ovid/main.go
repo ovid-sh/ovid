@@ -180,6 +180,31 @@ func main() {
 	case "test":
 		a := parse(cmd, argv, []string{"C", "run"}, []string{"list", "no-confine"})
 		os.Exit(tool.TestWith(dirArg(a, 0), tool.TestOpts{Filter: a.vals["run"], List: a.bools["list"], NoConfine: a.bools["no-confine"]}, w))
+	case "verify":
+		a := parse(cmd, argv, []string{"C", "pkg", "func", "timeout", "z3"}, []string{"std"})
+		o := tool.VerifyOpts{
+			Pkg:        a.vals["pkg"],
+			Func:       a.vals["func"],
+			IncludeStd: a.bools["std"],
+			Z3Path:     a.vals["z3"],
+		}
+		if v, ok := a.vals["timeout"]; ok {
+			if ms, err := strconv.Atoi(v); err == nil {
+				if ms <= 0 {
+					usageErr(cmd, "--timeout takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
+				}
+				o.TimeoutMS = ms
+			} else if d, err := time.ParseDuration(v); err == nil && d > 0 {
+				ms := int(d.Milliseconds())
+				if ms < 1 {
+					ms = 1
+				}
+				o.TimeoutMS = ms
+			} else {
+				usageErr(cmd, "--timeout takes milliseconds or a duration such as 2000 or 5s, got "+strconv.Quote(v))
+			}
+		}
+		os.Exit(tool.Verify(dirArg(a, 0), o, w))
 	case "dump":
 		a := parse(cmd, argv, []string{"C", "pkg", "o"}, nil)
 		os.Exit(tool.Dump(dirArg(a, 0), a.vals["pkg"], a.vals["o"], w))
@@ -264,7 +289,7 @@ func main() {
 		}
 		os.Exit(tool.EditOne(dirArg(a, 1<<30), op, from, tool.EditOpts{DryRun: a.bools["dry-run"], RequireClean: a.bools["require-clean"], AllowBroken: a.bools["allow-broken"], Show: a.bools["show"], Force: a.bools["force"], Revision: a.vals["rev"]}, w))
 	default:
-		usageErr("", "unknown command "+cmd+"; commands: init check build run test outline show refs grep edit replace insert append delete rename move dump version help")
+		usageErr("", "unknown command "+cmd+"; commands: init check build run test verify outline show refs grep edit replace insert append delete rename move dump version help")
 	}
 }
 

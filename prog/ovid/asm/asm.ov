@@ -161,6 +161,10 @@ func Jl(c *Code, lab i64) i64 {
   return Jcc(c, 0x8C, lab)
 }
 
+func Jo(c *Code, lab i64) i64 {
+  return Jcc(c, 0x80, lab)
+}
+
 func MovRegImm64(c *Code, reg i64, imm i64) i64 {
   var rex i64 = 0x48
   if reg >= 8 {
@@ -862,7 +866,7 @@ func StrHash(s bytes) i64 {
   var h i64 = 5381
   var i i64 = 0
   while i < len(s) {
-    h = ((h << 5) + h) + load8(ptr(s) + i)
+    h = wadd(wadd(h << 5, h), load8(ptr(s) + i))
     i = i + 1
   }
   return h

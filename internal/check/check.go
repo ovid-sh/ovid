@@ -1102,7 +1102,7 @@ func (c *checker) expr0(e *env, n *ir.Node) string {
 		c.want(e, n.Left, "i64", "left of "+opText[n.Op])
 		c.want(e, n.Right, "i64", "right of "+opText[n.Op])
 		return "i64"
-	case "ushr", "umulhi", "udiv", "urem", "ult":
+	case "ushr", "umulhi", "udiv", "urem", "ult", "wadd", "wsub", "wmul":
 		if n.Left == nil {
 			return c.builtinArity(e, n, 2)
 		}
@@ -1213,6 +1213,7 @@ var builtinForm = map[string]string{
 	"store8": "store8(addr, v)", "store16": "store16(addr, v)", "store32": "store32(addr, v)", "store64": "store64(addr, v)",
 	"bswap16": "bswap16(x) i64", "bswap32": "bswap32(x) i64", "bswap64": "bswap64(x) i64",
 	"ushr": "ushr(x, n) i64", "umulhi": "umulhi(a, b) i64", "udiv": "udiv(a, b) i64", "urem": "urem(a, b) i64", "ult": "ult(a, b) bool",
+	"wadd": "wadd(a, b) i64", "wsub": "wsub(a, b) i64", "wmul": "wmul(a, b) i64",
 	"bytes": "bytes(p, n) bytes", "ptr": "ptr(b) i64",
 }
 

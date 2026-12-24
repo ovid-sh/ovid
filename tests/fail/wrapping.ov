@@ -1,0 +1,8 @@
+package demo
+import ovid/io
+func main(io *ovid/io.Cap) i64 {
+  var a i64 = wadd(true, 1) + wsub(1, false) // error: type_mismatch 20 expected="i64" got="bool" // error: type_mismatch 39 expected="i64" got="bool"
+  var b i64 = wmul(a, true) // error: type_mismatch 23 expected="i64" got="bool"
+  var c i64 = wadd(1) // error: arity 15 expected="2" got="1"
+  return a + b + c
+}

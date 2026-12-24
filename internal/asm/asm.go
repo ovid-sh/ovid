@@ -538,6 +538,7 @@ func (b *Buf) Jcc(cc byte, label int) {
 func (b *Buf) Jz(label int)  { b.Jcc(0x84, label) }
 func (b *Buf) Jnz(label int) { b.Jcc(0x85, label) }
 func (b *Buf) Jl(label int)  { b.Jcc(0x8C, label) }
+func (b *Buf) Jo(label int)  { b.Jcc(0x80, label) }
 
 // PatchRel resolves branch fixups. Call after every label is marked.
 func (b *Buf) PatchRel() error {

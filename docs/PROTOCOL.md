@@ -38,9 +38,11 @@ one line to **stderr**, after whatever the program wrote there:
 
 `at` and `stack` (innermost first, frames outside the module left out) are
 there for a fault (SIGSEGV, SIGBUS, SIGFPE, SIGILL) on Linux, where the
-program runs under ptrace; `fault_addr` for SIGSEGV and SIGBUS. `ovid test`
-reports crashes with the same fields. A ^C reaches the program, and ovid
-stays to report it (`"signal":"interrupt"`).
+program runs under ptrace; `fault_addr` for SIGSEGV and SIGBUS. For
+`SIGILL`, `hint` distinguishes a signed `i64` arithmetic overflow trap
+(`+`, `-`, `*`, or unary `-`) from an index or slice bound out of range.
+`ovid test` reports crashes with the same fields. A ^C reaches the
+program, and ovid stays to report it (`"signal":"interrupt"`).
 
 `dump` writes the program tree as one JSON object. A string literal's
 bytes (a `str` node, or a `strptr`/`strlen`) are its `"value"`, or, when they are not valid UTF-8 (a
@@ -207,6 +209,8 @@ below. Codes:
 | `rolled_back` | one move of several failed; nothing was written | `moved_before_failure` |
 | `restore` | no longer produced: a move of several decls is planned in memory and written once | |
 | `bad_pattern` | grep's regexp does not compile | |
+| `verify` | formal verification failed before completion (e.g. Z3 binary missing or solver error) | |
+| `spec` | malformed `@requires`, `@ensures`, `@invariant`, or `@assert` verification comment | |
 | `compile`, `run`, `dump` | the backend, the launch (the program could not be placed or started; see above), or the dump failed | |
 | `init`, `exists` | init could not write, or `ovid.mod` already exists | |
 

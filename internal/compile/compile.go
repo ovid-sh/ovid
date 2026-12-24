@@ -34,8 +34,9 @@ func Compile(p *ir.Program) ([]byte, error) {
 // Mark says the code from Off (an offset into the code, which starts at
 // elf.CodeVAddr) up to the next mark belongs to the func or statement ID.
 type Mark struct {
-	Off int
-	ID  string
+	Off    int
+	ID     string
+	Reason string
 }
 
 // CompileMap is Compile plus the code map, in increasing Off order, which
@@ -189,11 +190,16 @@ type cg struct {
 }
 
 func (c *cg) mark(id string) {
+	c.markReason(id, "")
+}
+
+func (c *cg) markReason(id, reason string) {
 	if n := len(c.marks); n > 0 && c.marks[n-1].Off == len(c.b.Code) {
 		c.marks[n-1].ID = id
+		c.marks[n-1].Reason = reason
 		return
 	}
-	c.marks = append(c.marks, Mark{len(c.b.Code), id})
+	c.marks = append(c.marks, Mark{Off: len(c.b.Code), ID: id, Reason: reason})
 }
 
 // table places the elements of the table path.Name in rodata on first use
@@ -430,7 +436,7 @@ func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
 	c.b.Ret()
 	for _, t := range c.traps {
 		c.b.Mark(t.label)
-		c.mark(t.stmt)
+		c.markReason(t.stmt, t.reason)
 		c.b.Ud2()
 	}
 	return nil
@@ -440,15 +446,22 @@ func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
 // marked with the statement the check was emitted under (the current
 // mark: a while's condition is the while's) so a crash still names it.
 type trap struct {
-	label int
-	stmt  string
+	label  int
+	stmt   string
+	reason string
 }
 
 // trapLabel is where a failed check jumps. Out of line, the fall-through
 // of every check is its load; in line, the ud2 cost a loop over a table
 // half again as much (255 ms against 171 ms for 400M reads on a Zen 4).
-func (c *cg) trapLabel() int {
-	t := trap{c.b.NewLabel(), c.marks[len(c.marks)-1].ID}
+func (c *cg) trapLabel(reason string) int {
+	stmt := c.marks[len(c.marks)-1].ID
+	for _, t := range c.traps {
+		if t.stmt == stmt && t.reason == reason {
+			return t.label
+		}
+	}
+	t := trap{c.b.NewLabel(), stmt, reason}
 	c.traps = append(c.traps, t)
 	return t.label
 }
@@ -847,7 +860,7 @@ func exprMax(n *ir.Node, lv int) int {
 		return exprMax(n.Arg, lv)
 	case "bload":
 		return max2(max2(exprMax(n.Base, lv), exprMax(n.Left, lv+1), lv+1), exprMax(n.Right, lv+1), lv+1)
-	case "add", "sub", "mul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem", "ult", "eq", "ne", "lt", "le", "gt", "ge":
+	case "add", "sub", "mul", "wadd", "wsub", "wmul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem", "ult", "eq", "ne", "lt", "le", "gt", "ge":
 		return max2(exprMax(n.Left, lv), exprMax(n.Right, lv+1), lv)
 	case "land", "lor":
 		return max1(exprMax(n.Left, lv), exprMax(n.Right, lv))
@@ -967,14 +980,14 @@ func (c *cg) emitStmt(s *ir.Node) error {
 			if err != nil {
 				return err
 			}
-			c.b.Jcc(0x80|cc, c.trapLabel())
+			c.b.Jcc(0x80|cc, c.trapLabel("bounds"))
 			return nil
 		}
 		cc, err := c.emitCmp(&ir.Node{Op: "ult", Left: s.Addr, Right: s.Val}, 0)
 		if err != nil {
 			return err
 		}
-		c.b.Jcc(0x80|(cc^1), c.trapLabel())
+		c.b.Jcc(0x80|(cc^1), c.trapLabel("bounds"))
 		return nil
 	case "expr":
 		return c.emitExpr(s.Val, 0)
@@ -1186,9 +1199,9 @@ func (c *cg) aluOpnd(n, reg, k int, v int64) {
 
 func aluOf(op string) int {
 	switch op {
-	case "add":
+	case "add", "wadd":
 		return aluAdd
-	case "sub":
+	case "sub", "wsub":
 		return aluSub
 	case "and":
 		return aluAnd
@@ -1201,15 +1214,18 @@ func aluOf(op string) int {
 }
 
 func commutes(op string) bool {
-	return op == "add" || op == "mul" || op == "and" || op == "or" || op == "xor"
+	return op == "add" || op == "mul" || op == "wadd" || op == "wmul" || op == "and" || op == "or" || op == "xor"
 }
 
 // arithOpnd emits rax = rax op operand.
 func (c *cg) arithOpnd(op string, k int, v int64) {
 	switch op {
-	case "add", "sub", "and", "or", "xor":
+	case "add", "sub":
 		c.aluOpnd(aluOf(op), asm.RAX, k, v)
-	case "mul":
+		c.b.Jo(c.trapLabel("overflow"))
+	case "wadd", "wsub", "and", "or", "xor":
+		c.aluOpnd(aluOf(op), asm.RAX, k, v)
+	case "mul", "wmul":
 		switch k {
 		case kImm:
 			c.b.ImulRaxImm(int32(v))
@@ -1217,6 +1233,9 @@ func (c *cg) arithOpnd(op string, k int, v int64) {
 			c.b.ImulRaxMem(int32(v))
 		default:
 			c.b.ImulRaxReg(int(v))
+		}
+		if op == "mul" {
+			c.b.Jo(c.trapLabel("overflow"))
 		}
 	case "shl", "shr":
 		if k == kImm {
@@ -1363,9 +1382,18 @@ func (c *cg) arithRcx(op string) {
 	switch op {
 	case "add":
 		c.b.AddRaxRcx()
+		c.b.Jo(c.trapLabel("overflow"))
+	case "wadd":
+		c.b.AddRaxRcx()
 	case "sub":
 		c.b.SubRaxRcx()
+		c.b.Jo(c.trapLabel("overflow"))
+	case "wsub":
+		c.b.SubRaxRcx()
 	case "mul":
+		c.b.ImulRaxRcx()
+		c.b.Jo(c.trapLabel("overflow"))
+	case "wmul":
 		c.b.ImulRaxRcx()
 	case "and":
 		c.b.AndRaxRcx()
@@ -1814,6 +1842,9 @@ func (c *cg) emitAssign(i int, val *ir.Node) error {
 					c.b.MovRaxMemRbp(int32(v))
 					c.b.AluMemReg(aluOf(n.Op), disp, asm.RAX)
 				}
+				if n.Op == "add" || n.Op == "sub" {
+					c.b.Jo(c.trapLabel("overflow"))
+				}
 				return nil
 			}
 		}
@@ -1927,7 +1958,7 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 		c.b.MovRegImm64(asm.RCX, 0)
 		c.b.AbsImmLabel(off)
 		c.b.AluRegImm(aluCmp, asm.RAX, int32(cnt))
-		c.b.Jcc(0x83, c.trapLabel())
+		c.b.Jcc(0x83, c.trapLabel("bounds"))
 		c.b.LoadMem(64, asm.RCX, asm.RAX|3<<4, 0)
 		return nil
 	case "strlen":
@@ -1955,7 +1986,7 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 			return nil
 		}
 		return fmt.Errorf("name %s", n.Name)
-	case "add", "sub", "mul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem":
+	case "add", "sub", "mul", "wadd", "wsub", "wmul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem":
 		return c.emitArith(n, lv)
 	case "eq", "ne", "lt", "le", "gt", "ge", "ult":
 		cc, err := c.emitCmp(n, lv)
@@ -2006,6 +2037,7 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 			return err
 		}
 		c.b.NegRax()
+		c.b.Jo(c.trapLabel("overflow"))
 		return nil
 	case "bnot":
 		if err := c.emitExpr(n.Arg, lv); err != nil {
@@ -2024,7 +2056,7 @@ func (c *cg) emitExpr(n *ir.Node, lv int) error {
 		if err != nil {
 			return err
 		}
-		c.b.Jcc(0x80|(cc^1), c.trapLabel())
+		c.b.Jcc(0x80|(cc^1), c.trapLabel("bounds"))
 		return c.emitLoad(&ir.Node{Op: "load8", Arg: &ir.Node{Op: "add", Left: n.Base, Right: n.Left}}, lv, asm.RAX)
 	case "bswap16", "bswap32", "bswap64":
 		if err := c.emitExpr(n.Arg, lv); err != nil {
@@ -2153,7 +2185,7 @@ func (c *cg) typeOf(n *ir.Node) string {
 		return "invalid"
 	}
 	switch n.Op {
-	case "int", "strptr", "strlen", "sizeof", "add", "sub", "mul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem", "neg", "bnot", "index", "len", "load8", "load16", "load32", "load64", "bswap16", "bswap32", "bswap64", "syscall", "bload":
+	case "int", "strptr", "strlen", "sizeof", "add", "sub", "mul", "wadd", "wsub", "wmul", "div", "mod", "and", "or", "xor", "shl", "shr", "ushr", "umulhi", "udiv", "urem", "neg", "bnot", "index", "len", "load8", "load16", "load32", "load64", "bswap16", "bswap32", "bswap64", "syscall", "bload":
 		return "i64"
 	case "bool", "eq", "ne", "lt", "le", "gt", "ge", "ult", "land", "lor", "not":
 		return "bool"

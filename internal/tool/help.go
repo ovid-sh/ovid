@@ -38,6 +38,8 @@ Start here:
   ovid run --json [--timeout 5s]
                                the same, with exit, signal, and output as JSON
   ovid test [--run Name]       run Test* funcs, one process each
+  ovid verify [--pkg P] [--func F] [--std]
+                               formal verification (SMT/Z3) of safety and @contracts
 
 Read without opening whole files:
   ovid outline [--pkg P] [--ids]  packages, or one package's decls, a line each
@@ -144,10 +146,21 @@ Binary operators, Go precedence: || && == != < <= > >= + - | ^ * / % << >> &
 (>> is arithmetic). Unary: ! (bool), - and ^ (i64). Comparisons give bool;
 if/while conditions must be bool. && and || short-circuit and are ordinary
 values: var sp bool = c == 32 || c == 9 || c == 10.
-The operators are signed. The unsigned ones are spelled as calls:
+The operators are signed. Signed +, -, *, and unary - trap on signed
+i64 overflow (illegal instruction, which ovid test reports at the
+statement); wrapping 64-bit arithmetic is spelled wadd(a, b),
+wsub(a, b), and wmul(a, b). The unsigned ones are spelled as calls:
 ushr(x, n) (logical shift, count masked to 0..63 like >>), umulhi(a, b)
 (the high 64 bits of the 128-bit product), udiv(a, b), urem(a, b) (both
 trap on 0 like / and %), ult(a, b) bool.
+
+Verification annotations: comments immediately above a func or statement
+are checked by ovid verify (SMT via Z3) along with automatic checks for
+signed overflow, division by zero, and bytes/table bounds:
+  // @requires pred    precondition (on a func; caller must satisfy it)
+  // @ensures pred     postcondition (may name params, result, err)
+  // @invariant pred   loop invariant directly above while
+  // @assert pred      assertion directly above a statement
 
 Bytes: a bytes is an address and a length, two words, with checked
 access. "hi\n" is a bytes in read-only memory (so a store into one kills
@@ -326,6 +339,14 @@ ovid test [--run substr] [--list] [--no-confine]
   A test that ends the program (ovid/io.Exit) instead of returning reads
   "error":"exited" and is not ok, whatever its code.
   --list prints the tests without running them.
+ovid verify [--pkg P] [--func F] [--timeout MS|D] [--z3 path] [--std]
+  Proves signed i64 overflow absence, div-by-zero absence, bounds safety,
+  and @requires/@ensures/@invariant/@assert contracts with Z3. One
+  {"fact":"verify",func,status,checks,failures,skip_reason,ms} record per
+  func (status: proved, refuted, unknown, skipped; refuted failures carry
+  a counterexample), ending in
+  {"fact":"summary","ok",proved,refuted,unknown,skipped,revision,ms}. Exit
+  0 when refuted == 0 and unknown == 0, else 1.
 ovid outline [--pkg P] [--all] [--uses] [--ids] [--json] [--offset N] [--limit N]
   Packages: "path  funcs=N types=N consts=N  imports ...  files", one a
   line. --pkg P: the file's path, then "  line  sig" per decl (a struct as

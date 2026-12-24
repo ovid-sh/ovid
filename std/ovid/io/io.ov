@@ -607,6 +607,7 @@ func unlinkC(io *Cap, path i64) i64 {
 // 0 when path has none.
 func DirLen(path bytes) i64 {
   var n i64 = len(path)
+  // @invariant 0 <= n && n <= len(path)
   while n > 0 && path[n - 1] != 47 {
     n = n - 1
   }

@@ -1,0 +1,44 @@
+// Wrapping arithmetic builtins: wadd, wsub, wmul at i64 edges.
+package demo
+import ovid/io
+
+func Inc(x i64) i64 {
+  return wadd(x, 1)
+}
+
+func main(io *ovid/io.Cap) i64 {
+  var max i64 = 0x7FFFFFFFFFFFFFFF
+  var min i64 = 1 << 63
+  if wadd(max, 1) != min || Inc(max) != min {
+    return 1
+  }
+  if wsub(min, 1) != max {
+    return 2
+  }
+  if wmul(max, 2) != -2 || wmul(min, -1) != min {
+    return 3
+  }
+  var x i64 = max
+  x = wadd(x, 1)
+  if x != min {
+    return 4
+  }
+  x = wsub(x, 1)
+  if x != max {
+    return 5
+  }
+  // Computed operands (ArithRcx path) and in-place register/frame wrap.
+  var y i64 = wadd(max + 0, 1 + 0)
+  if y != min {
+    return 6
+  }
+  var z i64 = wsub(min + 0, 1 + 0)
+  if z != max {
+    return 7
+  }
+  var p i64 = wmul(max + 0, 2 + 0)
+  if p != -2 {
+    return 8
+  }
+  return 0
+}

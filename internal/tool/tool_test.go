@@ -1330,7 +1330,7 @@ func TestLoopWrap(io *ovid/io.Cap) i64 {
   var i i64 = 1
   while i < len(b) {
     s = s + b[i]
-    i = i + 9223372036854775807
+    i = wadd(i, 9223372036854775807)
   }
   return s
 }
@@ -1338,7 +1338,7 @@ func TestLoopEntryWrap(io *ovid/io.Cap) i64 {
   var b bytes = "abc"
   var s i64 = 0
   var i i64 = 9223372036854775807
-  i = i + 1
+  i = wadd(i, 1)
   while i < len(b) {
     s = s + b[i]
     i = i + 1

@@ -76,8 +76,9 @@ func Parse(p i64, n i64, out i64) i64 {
       acc = acc * 10
       if acc < MinI64 + d {
         bad = true
+      } else {
+        acc = acc - d
       }
-      acc = acc - d
     }
     i = i + 1
   }

@@ -42,6 +42,7 @@ type C struct {
   localBytes i64
   epi i64
   traps *ovid/mem.Buf
+  curStmt i64
   cell i64
   err i64
   peak i64
@@ -168,7 +169,7 @@ func TableOf(c *C, n *ovid/parse.Node) *ovid/parse.Decl {
 // ArithOp: the binary operators that EmitArith evaluates into rax, the
 // unsigned builtins among them.
 func ArithOp(op i64) bool {
-  return (op >= ovid/parse.OP_ADD && op <= ovid/parse.OP_SHR) || (ovid/parse.UnsignedOp(op) && op != ovid/parse.OP_ULT)
+  return (op >= ovid/parse.OP_ADD && op <= ovid/parse.OP_SHR) || (ovid/parse.UnsignedOp(op) && op != ovid/parse.OP_ULT) || ovid/parse.WrapOp(op)
 }
 
 // CmpOp groups the comparisons, ult among them: each sets the flags and
@@ -1025,10 +1026,10 @@ func AluOpnd(c *C, n i64, reg i64, k i64, v i64) i64 {
 }
 
 func AluOf(op i64) i64 {
-  if op == ovid/parse.OP_ADD {
+  if op == ovid/parse.OP_ADD || op == ovid/parse.OP_WADD {
     return ALU_ADD
   }
-  if op == ovid/parse.OP_SUB {
+  if op == ovid/parse.OP_SUB || op == ovid/parse.OP_WSUB {
     return ALU_SUB
   }
   if op == ovid/parse.OP_AND {
@@ -1044,22 +1045,30 @@ func AluOf(op i64) i64 {
 }
 
 func Commutes(op i64) bool {
-  return op == ovid/parse.OP_ADD || op == ovid/parse.OP_MUL || op == ovid/parse.OP_AND || op == ovid/parse.OP_OR || op == ovid/parse.OP_XOR
+  return op == ovid/parse.OP_ADD || op == ovid/parse.OP_MUL || op == ovid/parse.OP_WADD || op == ovid/parse.OP_WMUL || op == ovid/parse.OP_AND || op == ovid/parse.OP_OR || op == ovid/parse.OP_XOR
 }
 
 // ArithOpnd emits rax = rax op operand.
 func ArithOpnd(c *C, op i64, k i64, v i64) i64 {
   if AluOf(op) >= 0 {
-    return AluOpnd(c, AluOf(op), 0, k, v)
+    AluOpnd(c, AluOf(op), 0, k, v)
+    if op == ovid/parse.OP_ADD || op == ovid/parse.OP_SUB {
+      ovid/asm.Jo(c.code, TrapLabel(c, 1))
+    }
+    return 0
   }
-  if op == ovid/parse.OP_MUL {
+  if op == ovid/parse.OP_MUL || op == ovid/parse.OP_WMUL {
     if k == KIMM {
-      return ovid/asm.ImulRaxImm(c.code, v)
+      ovid/asm.ImulRaxImm(c.code, v)
+    } else if k == KMEM {
+      ovid/asm.ImulRaxMem(c.code, v)
+    } else {
+      ovid/asm.ImulRaxReg(c.code, v)
     }
-    if k == KMEM {
-      return ovid/asm.ImulRaxMem(c.code, v)
+    if op == ovid/parse.OP_MUL {
+      ovid/asm.Jo(c.code, TrapLabel(c, 1))
     }
-    return ovid/asm.ImulRaxReg(c.code, v)
+    return 0
   }
   if k == KIMM && (op == ovid/parse.OP_SHL || op == ovid/parse.OP_SHR) {
     // The same count the cl form would use: the low six bits.
@@ -1181,10 +1190,10 @@ func Magic(c *C, d i64) i64 {
   var j i64 = 0
   while p < 64 || j < e || (j == e && exact) {
     p = p + 1
-    q = q * 2
+    q = wmul(q, 2)
     r = r * 2
     if r >= ad {
-      q = q + 1
+      q = wadd(q, 1)
       r = r - ad
     }
     if p == 63 {
@@ -1207,13 +1216,28 @@ func Magic(c *C, d i64) i64 {
 func ArithRcx(c *C, op i64) i64 {
   if op == ovid/parse.OP_ADD {
     ovid/asm.AddRaxRcx(c.code)
+    ovid/asm.Jo(c.code, TrapLabel(c, 1))
+    return 0
+  }
+  if op == ovid/parse.OP_WADD {
+    ovid/asm.AddRaxRcx(c.code)
     return 0
   }
   if op == ovid/parse.OP_SUB {
     ovid/asm.SubRaxRcx(c.code)
+    ovid/asm.Jo(c.code, TrapLabel(c, 1))
+    return 0
+  }
+  if op == ovid/parse.OP_WSUB {
+    ovid/asm.SubRaxRcx(c.code)
     return 0
   }
   if op == ovid/parse.OP_MUL {
+    ovid/asm.ImulRaxRcx(c.code)
+    ovid/asm.Jo(c.code, TrapLabel(c, 1))
+    return 0
+  }
+  if op == ovid/parse.OP_WMUL {
     ovid/asm.ImulRaxRcx(c.code)
     return 0
   }
@@ -1734,16 +1758,19 @@ func EmitAssign(c *C, s *ovid/parse.Node, loc i64) i64 {
       v = c.opv
       if k != KNONE {
         if reg >= 0 {
-          return AluOpnd(c, AluOf(n.op), reg, k, v)
+          AluOpnd(c, AluOf(n.op), reg, k, v)
+        } else if k == KIMM {
+          ovid/asm.AluMemImm(c.code, AluOf(n.op), disp, v)
+        } else if k == KREG {
+          ovid/asm.AluMemReg(c.code, AluOf(n.op), disp, v)
+        } else {
+          ovid/asm.MovRaxMemRbp(c.code, v)
+          ovid/asm.AluMemReg(c.code, AluOf(n.op), disp, 0)
         }
-        if k == KIMM {
-          return ovid/asm.AluMemImm(c.code, AluOf(n.op), disp, v)
+        if n.op == ovid/parse.OP_ADD || n.op == ovid/parse.OP_SUB {
+          ovid/asm.Jo(c.code, TrapLabel(c, 1))
         }
-        if k == KREG {
-          return ovid/asm.AluMemReg(c.code, AluOf(n.op), disp, v)
-        }
-        ovid/asm.MovRaxMemRbp(c.code, v)
-        return ovid/asm.AluMemReg(c.code, AluOf(n.op), disp, 0)
+        return 0
       }
     }
   }
@@ -1953,7 +1980,7 @@ func EmitExpr(c *C, n *ovid/parse.Node, lv i64) i64 {
     if bcc < 0 {
       return c.err
     }
-    ovid/asm.Jcc(c.code, 0x80 | (bcc ^ 1), TrapLabel(c))
+    ovid/asm.Jcc(c.code, 0x80 | (bcc ^ 1), TrapLabel(c, 0))
     var ld *ovid/parse.Node = ovid/io.Alloc(c.io, sizeof(ovid/parse.Node)) as *ovid/parse.Node
     ld.op = ovid/parse.OP_LOAD8
     var ad *ovid/parse.Node = ovid/io.Alloc(c.io, sizeof(ovid/parse.Node)) as *ovid/parse.Node
@@ -1977,7 +2004,7 @@ func EmitExpr(c *C, n *ovid/parse.Node, lv i64) i64 {
     ovid/asm.MovRegImm64(c.code, 1, 0)
     ovid/asm.AbsHere(c.code, it.ro - 1)
     ovid/asm.AluRegImm(c.code, 7, 0, it.tabn)
-    ovid/asm.Jcc(c.code, 0x83, TrapLabel(c))
+    ovid/asm.Jcc(c.code, 0x83, TrapLabel(c, 0))
     ovid/asm.LoadMem(c.code, 64, 1, 48, 0)
     return 0
   }
@@ -2076,6 +2103,7 @@ func EmitExpr(c *C, n *ovid/parse.Node, lv i64) i64 {
     ovid/asm.MovzxRaxAl(c.code)
   } else if op == ovid/parse.OP_NEG {
     ovid/asm.NegRax(c.code)
+    ovid/asm.Jo(c.code, TrapLabel(c, 1))
   } else if ovid/parse.BswapOp(op) {
     ovid/asm.BswapRax(c.code, ovid/parse.OpWidth(op))
   } else {
@@ -2089,8 +2117,12 @@ func EmitStmts(c *C, s *ovid/parse.Node) i64 {
     return c.err
   }
   while s != 0 as *ovid/parse.Node {
+    c.curStmt = s.num
     if EmitStmt(c, s) != 0 {
       return c.err
+    }
+    if s.then != 0 as *ovid/parse.Node || s.els != 0 as *ovid/parse.Node || s.body != 0 as *ovid/parse.Node {
+      c.curStmt = s.num
     }
     s = s.next
   }
@@ -2178,7 +2210,7 @@ func EmitStmt(c *C, s *ovid/parse.Node) i64 {
     if ccc < 0 {
       return c.err
     }
-    ovid/asm.Jcc(c.code, 0x80 | (ccc ^ when), TrapLabel(c))
+    ovid/asm.Jcc(c.code, 0x80 | (ccc ^ when), TrapLabel(c, 0))
     return 0
   }
   if op == ovid/parse.OP_EXPR {
@@ -2280,6 +2312,7 @@ func EmitStmt(c *C, s *ovid/parse.Node) i64 {
     if berr != 0 {
       return c.err
     }
+    c.curStmt = s.num
     ovid/asm.Mark(c.code, test)
     if EmitJump(c, s.cond, 0, top, true) != 0 {
       return c.err
@@ -2324,6 +2357,7 @@ func EmitFunc(c *C, fn *ovid/parse.Decl) i64 {
   }
   c.epi = ovid/asm.NewLabel(c.code)
   c.traps.len = 0
+  c.curStmt = 0
   ovid/asm.Mark(c.code, fn.lab)
   ovid/asm.PushReg(c.code, 5)
   ovid/asm.MovRegReg(c.code, 5, 4)
@@ -2375,16 +2409,29 @@ func EmitFunc(c *C, fn *ovid/parse.Decl) i64 {
   while i < c.traps.len {
     ovid/asm.Mark(c.code, load64(c.traps.data + i))
     ovid/asm.Ud2(c.code)
-    i = i + 8
+    i = i + 24
   }
   return 0
 }
 
 // TrapLabel is where a failed check jumps: its own ud2 out of line,
 // after the func's ret, so the fall-through of every check is its load.
-func TrapLabel(c *C) i64 {
+// reason 0 = bounds, 1 = overflow; deduplicated per (curStmt, reason).
+func TrapLabel(c *C, reason i64) i64 {
+  var i i64 = 0
+  while i < c.traps.len {
+    var rec i64 = c.traps.data + i
+    if load64(rec + 8) == c.curStmt && load64(rec + 16) == reason {
+      return load64(rec)
+    }
+    i = i + 24
+  }
   var lab i64 = ovid/asm.NewLabel(c.code)
   store64(c.cell, lab)
+  ovid/mem.WBytes(c.io, c.traps, bytes(c.cell, 8))
+  store64(c.cell, c.curStmt)
+  ovid/mem.WBytes(c.io, c.traps, bytes(c.cell, 8))
+  store64(c.cell, reason)
   ovid/mem.WBytes(c.io, c.traps, bytes(c.cell, 8))
   return lab
 }

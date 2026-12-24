@@ -46,12 +46,12 @@ func Pair(x i64, y i64) i64 {
 func Assign(x i64) i64 {
   var x0 i64 = x
   var r i64 = x % 10
-  x = x + 1
+  x = wadd(x, 1)
   var q i64 = x / 10
-  var bad i64 = Nz(r - rmod(x0, 10)) + Nz(q - rdiv(x0 + 1, 10))
+  var bad i64 = Nz(r - rmod(x0, 10)) + Nz(q - rdiv(wadd(x0, 1), 10))
   x = x / 10
   r = x % 10
-  return bad + Nz(r - rmod(rdiv(x0 + 1, 10), 10))
+  return bad + Nz(r - rmod(rdiv(wadd(x0, 1), 10), 10))
 }
 
 // Branch divides on one path only; where the paths meet, the quotient
@@ -64,7 +64,7 @@ func Branch(x i64, f bool) i64 {
   }
   var q i64 = x / 9
   bad = bad + Nz(q - rdiv(x, 9))
-  x = x + 5
+  x = wadd(x, 5)
   if f && ((x % 11) == 3) {
     bad = bad + Nz((x / 11) - rdiv(x, 11))
   }
@@ -73,7 +73,7 @@ func Branch(x i64, f bool) i64 {
     bad = bad + Nz((x / 13) - rdiv(x, 13))
   }
   if f {
-    bad = bad + Nz(r - rmod(x - 5, 9))
+    bad = bad + Nz(r - rmod(wsub(x, 5), 9))
   }
   return bad
 }
@@ -109,22 +109,22 @@ func Loop(io *ovid/io.Cap, x i64) i64 {
 // Inner divides locals by constants as well, so it keeps its own quotient
 // in the register its callers keep theirs in.
 func Inner(x i64) i64 {
-  return (x % 7) + ((x / 7) * 100)
+  return wadd(x % 7, wmul(x / 7, 100))
 }
 
 // Frame's x is used only twice, so it lives in the frame.
 func Frame(x i64) i64 {
   var r i64 = Inner(x % 10)
-  return r + ((x / 10) * 1000)
+  return wadd(r, wmul(x / 10, 1000))
 }
 
 // Calls calls between the two divisions.
 func Calls(x i64) i64 {
   var r i64 = x % 7
-  var z i64 = Inner(x + 3)
+  var z i64 = Inner(wadd(x, 3))
   var q i64 = x / 7
-  var bad i64 = Nz(z - (rmod(x + 3, 7) + (rdiv(x + 3, 7) * 100)))
-  bad = bad + Nz(Frame(x) - (Inner(rmod(x, 10)) + (rdiv(x, 10) * 1000)))
+  var bad i64 = Nz(z - wadd(rmod(wadd(x, 3), 7), wmul(rdiv(wadd(x, 3), 7), 100)))
+  bad = bad + Nz(Frame(x) - wadd(Inner(rmod(x, 10)), wmul(rdiv(x, 10), 1000)))
   return bad + (Nz(r - rmod(x, 7)) + Nz(q - rdiv(x, 7)))
 }
 
@@ -153,16 +153,16 @@ func Full(x i64) i64 {
     bad = bad + Nz(z - Inner(b))
     // Temps six deep, while a quotient is kept.
     r = a % 10
-    var s i64 = (a * 3) + ((b * 3) + ((c * 3) + ((d * 3) + ((e * 3) + ((f * 3) + (a * 5))))))
+    var s i64 = wadd(wmul(a, 3), wadd(wmul(b, 3), wadd(wmul(c, 3), wadd(wmul(d, 3), wadd(wmul(e, 3), wadd(wmul(f, 3), wmul(a, 5)))))))
     q = a / 10
     bad = bad + (Nz(r - rmod(a, 10)) + Nz(q - rdiv(a, 10)))
-    bad = bad + Nz(s - (((((a + b) + (c + d)) + (e + f)) * 3) + (a * 5)))
-    a = a + b
-    b = b + c
-    c = c + d
-    d = d + e
-    e = e + f
-    f = f + a
+    bad = bad + Nz(s - wadd(wmul(wadd(wadd(wadd(a, b), wadd(c, d)), wadd(e, f)), 3), wmul(a, 5)))
+    a = wadd(a, b)
+    b = wadd(b, c)
+    c = wadd(c, d)
+    d = wadd(d, e)
+    e = wadd(e, f)
+    f = wadd(f, a)
     i = i + 1
   }
   return bad
@@ -187,14 +187,14 @@ func main(io *ovid/io.Cap) i64 {
   var i i64 = 0
   while i < 400 {
     pair = pair + Pair(x, x ^ 0x5555)
-    pair = pair + Pair(x >> (i % 64), 0 - (x >> (i % 64)))
+    pair = pair + Pair(x >> (i % 64), wsub(0, x >> (i % 64)))
     assign = assign + Assign(x >> (i % 64))
     branch = branch + Branch(x >> (i % 64), (i % 3) == 0)
-    branch = branch + Branch(0 - (x >> (i % 64)), (i % 2) == 0)
+    branch = branch + Branch(wsub(0, x >> (i % 64)), (i % 2) == 0)
     loop = loop + Loop(io, (x >> (i % 64)) & 0xFFFFFFFF)
     calls = calls + Calls(x >> (i % 64))
     full = full + Full((x >> (i % 64)) >> 4)
-    x = (x * 6364136223846793005) + 1442695040888963407
+    x = wadd(wmul(x, 6364136223846793005), 1442695040888963407)
     i = i + 1
   }
   Put(io, "pair ", pair)

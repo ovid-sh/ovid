@@ -206,6 +206,15 @@ func WOp(e *E, op i64) i64 {
   if op == OP_ULT {
     return WL(e, "ult")
   }
+  if op == OP_WADD {
+    return WL(e, "wadd")
+  }
+  if op == OP_WSUB {
+    return WL(e, "wsub")
+  }
+  if op == OP_WMUL {
+    return WL(e, "wmul")
+  }
   if op == OP_INDEX {
     return WL(e, "index")
   }

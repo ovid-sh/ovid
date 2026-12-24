@@ -969,7 +969,7 @@ func (p *parser) primary0() *ir.Node {
 			return &ir.Node{ID: p.eid(), Op: "blen", Base: t}
 		}
 		return &ir.Node{ID: p.eid(), Op: "len", Name: t.Name, Pkg: t.Pkg, Base: t, NameSpan: t.NameSpan}
-	case p.peekKw("ushr"), p.peekKw("umulhi"), p.peekKw("ult"), p.peekKw("udiv"), p.peekKw("urem"):
+	case p.peekKw("ushr"), p.peekKw("umulhi"), p.peekKw("ult"), p.peekKw("udiv"), p.peekKw("urem"), p.peekKw("wadd"), p.peekKw("wsub"), p.peekKw("wmul"):
 		// The unsigned operations are binary operators spelled as calls.
 		op := p.ident()
 		args, ok := p.builtinArgs(2)
