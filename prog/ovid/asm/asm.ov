@@ -88,6 +88,7 @@ func PutU32(p i64, v i64) i64 {
   return 0
 }
 
+// @requires 0 <= p && p <= 9223372036854775803
 func PutU64(p i64, v i64) i64 {
   PutU32(p, v)
   PutU32(p + 4, v >> 32)
@@ -935,6 +936,8 @@ const LOADADDR i64 = 4194304
 const HEADERSIZE i64 = 232
 const PAGESIZE i64 = 4096
 
+// @requires 0 <= codeLen && codeLen <= 1073741824
+// @ensures result >= LOADADDR + HEADERSIZE
 func RodataVAddr(codeLen i64) i64 {
   var end i64 = (LOADADDR + HEADERSIZE) + codeLen
   var page i64 = ((end + PAGESIZE) - 1) / PAGESIZE * PAGESIZE

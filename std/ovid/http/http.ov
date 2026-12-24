@@ -77,6 +77,7 @@ type Stdio struct {
 }
 
 // Method is the request method ("GET").
+// @requires r != 0 as *Request
 func Method(r *Request) bytes {
   return r.method
 }
@@ -88,8 +89,11 @@ func MethodIs(r *Request, lit bytes) bool {
 }
 
 // Path is the request target up to "?", not percent-decoded.
+// @requires r != 0 as *Request
+// @ensures 0 <= len(result) && len(result) <= len(r.target)
 func Path(r *Request) bytes {
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(r.target)
   while i < len(r.target) && r.target[i] != 63 {
     i = i + 1
   }
@@ -102,6 +106,7 @@ func PathIs(r *Request, lit bytes) bool {
 }
 
 // Query is what follows "?" in the target, or empty.
+// @requires r != 0 as *Request
 func Query(r *Request) bytes {
   var p i64 = len(Path(r))
   if p < len(r.target) {
@@ -111,12 +116,14 @@ func Query(r *Request) bytes {
 }
 
 // Body is the request body.
+// @requires r != 0 as *Request
 func Body(r *Request) bytes {
   return r.body
 }
 
 // Err is 0 for a request that was read whole, else an ERR_ value. The
 // other funcs of a request with an error see empty values.
+// @requires r != 0 as *Request
 func Err(r *Request) i64 {
   return r.err
 }
@@ -174,6 +181,8 @@ func NewResponse(io *ovid/io.Cap) *Response {
 
 // SetStatus sets the status code. It returns 0, or -1 (and changes
 // nothing) for a code outside 100 to 599.
+// @requires res != 0 as *Response
+// @ensures (100 <= code && code <= 599) || result == -1
 func SetStatus(res *Response, code i64) i64 {
   if code < 100 || code > 599 {
     return -1
@@ -211,6 +220,7 @@ func WriteInt(io *ovid/io.Cap, res *Response, v i64) i64 {
 }
 
 // Status is the response's status code.
+// @requires res != 0 as *Response
 func Status(res *Response) i64 {
   return res.status
 }

@@ -33,6 +33,7 @@ func WInt(io *ovid/io.Cap, b *ovid/mem.Buf, v i64) i64 {
 // ValidUtf8 reports whether s is all valid UTF-8.
 func ValidUtf8(s bytes) bool {
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(s)
   while i < len(s) {
     var sz i64 = Utf8Len(s[i:len(s)])
     if sz == 0 {

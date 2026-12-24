@@ -340,8 +340,9 @@ ovid test [--run substr] [--list] [--no-confine]
   "error":"exited" and is not ok, whatever its code.
   --list prints the tests without running them.
 ovid verify [--pkg P] [--func F] [--timeout MS|D] [--z3 path] [--std]
-  Proves signed i64 overflow absence, div-by-zero absence, bounds safety,
-  and @requires/@ensures/@invariant/@assert contracts with Z3. One
+  Proves signed i64 overflow absence, div-by-zero absence, null-deref
+  absence on *Struct fields, bounds safety, bitwise/unsigned ops, and
+  @requires/@ensures/@invariant/@assert contracts with Z3. One
   {"fact":"verify",func,status,checks,failures,skip_reason,ms} record per
   func (status: proved, refuted, unknown, skipped; refuted failures carry
   a counterexample), ending in

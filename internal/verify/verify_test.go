@@ -357,7 +357,53 @@ func TestVerifyRealOvidCode(t *testing.T) {
 	sort.Slice(reasons, func(i, j int) bool { return reasons[i].n > reasons[j].n })
 	t.Logf("skip reasons: %+v", reasons)
 
-	for _, id := range []string{"fn:ovid/sha.HexDig", "fn:ovid/sha.Add", "fn:ovid/io.Code", "fn:ovid/io.ErrText", "fn:ovid/io.DirLen"} {
+	for _, id := range []string{
+		"fn:ovid/sha.HexDig",
+		"fn:ovid/sha.Add",
+		"fn:ovid/io.Code",
+		"fn:ovid/io.ErrText",
+		"fn:ovid/io.DirLen",
+		"fn:ovid/asm.RodataVAddr",
+		"fn:ovid/asm.PutU64",
+		"fn:ovid/cg.CalleeReg",
+		"fn:ovid/cg.TempCand",
+		"fn:ovid/parse.ValidUtf8",
+	} {
+		if r, ok := byID[id]; !ok || r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v (present=%v)", id, r, ok)
+		}
+	}
+}
+
+func TestVerifyHttpStd(t *testing.T) {
+	needZ3(t)
+	m := loadTestModule(t, map[string]string{
+		"demo/main.ov": `package demo
+import ovid/io
+import ovid/http
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`,
+	})
+	results, err := VerifyModule(m, Options{TimeoutMS: 2000}, true)
+	if err != nil {
+		t.Fatalf("VerifyModule: %v", err)
+	}
+	byID := map[string]FuncResult{}
+	for _, r := range results {
+		byID[r.Func] = r
+	}
+	for _, id := range []string{
+		"fn:ovid/http.Method",
+		"fn:ovid/http.Path",
+		"fn:ovid/http.Query",
+		"fn:ovid/http.Body",
+		"fn:ovid/http.Err",
+		"fn:ovid/http.SetStatus",
+		"fn:ovid/http.Status",
+	} {
 		if r, ok := byID[id]; !ok || r.Status != "proved" {
 			t.Fatalf("%s: want proved, got %+v (present=%v)", id, r, ok)
 		}
@@ -398,5 +444,147 @@ func main(io *ovid/io.Cap) i64 {
 		if r := res[fn]; r.Status != "proved" {
 			t.Fatalf("%s: want proved, got %+v", fn, r)
 		}
+	}
+}
+
+func TestVerifyStructHeap(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+type Pair struct {
+  a i64
+  b i64
+  tag bytes
+}
+
+func UncheckedRead(p *Pair) i64 {
+  return p.a
+}
+
+func GuardedRead(p *Pair) i64 {
+  if p == 0 as *Pair {
+    return 0
+  }
+  return p.a
+}
+
+// @requires p != 0 as *Pair
+func WriteAndCheck(p *Pair, x i64) i64 {
+  var origB i64 = p.b
+  p.a = x
+  // @assert p.a == x
+  // @assert p.b == origB
+  return p.a
+}
+
+// @requires p != 0 as *Pair
+func BranchMerge(p *Pair, cond bool) i64 {
+  if cond {
+    p.a = 10
+  } else {
+    p.a = 20
+  }
+  // @assert p.a == 10 || p.a == 20
+  return p.a
+}
+
+// @requires p != 0 as *Pair
+// @ensures len(result) <= len(p.tag)
+func PureSliceTag(p *Pair) bytes {
+  if len(p.tag) > 0 {
+    return p.tag[0:len(p.tag) - 1]
+  }
+  return p.tag
+}
+
+// @requires p != 0 as *Pair
+func UsePureHelper(p *Pair) i64 {
+  var t bytes = p.tag
+  var sub bytes = PureSliceTag(p)
+  // @assert len(sub) <= len(t)
+  return len(sub)
+}
+
+// @requires p != 0 as *Pair
+func MutateA(p *Pair, v i64) i64 {
+  p.a = v
+  return 0
+}
+
+// @requires p != 0 as *Pair
+func HavocAfterCall(p *Pair) i64 {
+  p.a = 1
+  MutateA(p, 2)
+  // @assert p.a == 1
+  return p.a
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	if r := res["fn:demo.UncheckedRead"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "null_deref" {
+		t.Fatalf("UncheckedRead: want refuted null_deref, got %+v", r)
+	}
+	for _, fn := range []string{"fn:demo.GuardedRead", "fn:demo.WriteAndCheck", "fn:demo.BranchMerge", "fn:demo.PureSliceTag", "fn:demo.UsePureHelper"} {
+		if r := res[fn]; r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v", fn, r)
+		}
+	}
+	if r := res["fn:demo.HavocAfterCall"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "assert" {
+		t.Fatalf("HavocAfterCall: want refuted assert, got %+v", r)
+	}
+}
+
+func TestVerifyBitwise(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+func XorSelf(x i64) i64 {
+  var z i64 = x ^ x
+  // @assert z == 0
+  return z
+}
+
+func Absorb(x i64, y i64) i64 {
+  var z i64 = (x | y) & x
+  // @assert z == x
+  return z
+}
+
+func BnotIdentity(x i64) i64 {
+  var z i64 = ^x
+  // @assert z == -1 - x
+  return z
+}
+
+func PackU16(x i64, y i64) i64 {
+  var z i64 = ((x & 255) << 8) | (y & 255)
+  // @assert 0 <= z && z <= 65535
+  return z
+}
+
+func UdivBuggy(a i64, b i64) i64 {
+  return udiv(a, b)
+}
+
+// @requires b != 0
+func UdivSafe(a i64, b i64) i64 {
+  return udiv(a, b)
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	for _, fn := range []string{"fn:demo.XorSelf", "fn:demo.Absorb", "fn:demo.BnotIdentity", "fn:demo.PackU16", "fn:demo.UdivSafe"} {
+		if r := res[fn]; r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v", fn, r)
+		}
+	}
+	if r := res["fn:demo.UdivBuggy"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "div_zero" {
+		t.Fatalf("UdivBuggy: want refuted div_zero, got %+v", r)
 	}
 }

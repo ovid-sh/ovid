@@ -1722,6 +1722,8 @@ func ParseInt(p *P, s i64, e i64) i64 {
 
 // Utf8Len is the length of the valid UTF-8 sequence at the start of q, or
 // 0 if it is invalid, like utf8.DecodeRune's RuneError/1.
+// @requires len(q) > 0
+// @ensures 0 <= result && result <= len(q)
 func Utf8Len(q bytes) i64 {
   var c i64 = load8(ptr(q))
   if c < 128 {

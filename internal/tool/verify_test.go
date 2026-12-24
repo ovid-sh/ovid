@@ -58,7 +58,7 @@ func main(io *ovid/io.Cap) i64 {
 			t.Fatalf("missing fn:demo.Inc record in:\n%s", buf.String())
 		}
 		sum := rs[len(rs)-1]
-		if sum["fact"] != "summary" || sum["ok"] != true || sum["proved"] != float64(1) || sum["refuted"] != float64(0) {
+		if sum["fact"] != "summary" || sum["ok"] != true || sum["proved"] != float64(2) || sum["refuted"] != float64(0) {
 			t.Fatalf("unexpected summary: %v", sum)
 		}
 	})

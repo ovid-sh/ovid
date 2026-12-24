@@ -749,6 +749,8 @@ func ExprCalls(n *ovid/parse.Node) bool {
 }
 
 // CalleeReg is the j-th callee-saved register: rbx, r12, r13, r14, r15.
+// @requires 0 <= j && j < 5
+// @ensures result == 3 || (12 <= result && result <= 15)
 func CalleeReg(j i64) i64 {
   if j == 0 {
     return 3
@@ -817,6 +819,8 @@ func AllocRegs(c *C, body *ovid/parse.Node, nparams i64) i64 {
 
 // TempCand is the j-th register a temp may take: r11, r10, r9, r8, rsi,
 // rdi.
+// @requires 0 <= j && j < 6
+// @ensures 6 <= result && result <= 11
 func TempCand(j i64) i64 {
   if j < 4 {
     return 11 - j

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ovid/internal/check"
 	"ovid/internal/ir"
 	"ovid/internal/module"
 )
@@ -21,9 +22,17 @@ type bytesVal struct {
 	len string
 }
 
+type fieldHeap struct {
+	typ string // resolved field type: "i64", "bool", "bytes", or "*pkg.T"
+	smt string // (Array Int Int) or (Array Int Bool) for scalar/ptr fields
+	arr string // (Array Int (Array Int Int)) for bytes fields
+	off string // (Array Int Int) for bytes fields
+	ln  string // (Array Int Int) for bytes fields
+}
+
 type symVal struct {
-	typ string // "i64", "bool", "bytes"
-	smt string // scalar SMT expression ("i64" or "bool")
+	typ string // "i64", "bool", "bytes", or "*pkg.T"
+	smt string // scalar or pointer SMT expression ("i64", "bool", or "*pkg.T")
 	b   bytesVal
 }
 
@@ -47,6 +56,8 @@ type vc struct {
 
 type symState struct {
 	vars       map[string]symVal
+	heaps      map[string]fieldHeap
+	heapEpoch  int
 	pc         []string
 	terminated bool
 	broke      bool
@@ -57,6 +68,8 @@ type symState struct {
 func (s *symState) clone() *symState {
 	cp := &symState{
 		vars:       make(map[string]symVal, len(s.vars)),
+		heaps:      make(map[string]fieldHeap, len(s.heaps)),
+		heapEpoch:  s.heapEpoch,
 		pc:         append([]string(nil), s.pc...),
 		terminated: s.terminated,
 		broke:      s.broke,
@@ -65,6 +78,9 @@ func (s *symState) clone() *symState {
 	}
 	for k, v := range s.vars {
 		cp.vars[k] = v
+	}
+	for k, fh := range s.heaps {
+		cp.heaps[k] = fh
 	}
 	return cp
 }
@@ -75,19 +91,24 @@ type funcKey struct {
 }
 
 type vcgen struct {
-	mod      *module.Module
-	specs    *ModuleSpecs
-	pkg      *ir.Package
-	fn       *ir.Func
-	pkgs     map[string]*ir.Package
-	funcs    map[funcKey]*ir.Func
-	decls    strings.Builder
-	vcs      []vc
-	paramEnv map[string]symVal
-	watch    []watchVar
-	seq      int
-	curStmt  *ir.Node
-	skip     string
+	mod          *module.Module
+	specs        *ModuleSpecs
+	pkg          *ir.Package
+	specPkg      *ir.Package
+	fn           *ir.Func
+	pkgs         map[string]*ir.Package
+	funcs        map[funcKey]*ir.Func
+	decls        strings.Builder
+	vcs          []vc
+	paramEnv     map[string]symVal
+	epochHeaps   map[int]map[string]fieldHeap
+	heapTypes    map[string]string
+	heapEpochSeq int
+	modHeapCache map[funcKey]bool
+	watch        []watchVar
+	seq          int
+	curStmt      *ir.Node
+	skip         string
 }
 
 type funcPlan struct {
@@ -98,13 +119,16 @@ type funcPlan struct {
 
 func buildFuncPlan(m *module.Module, ms *ModuleSpecs, pkg *ir.Package, fn *ir.Func) *funcPlan {
 	v := &vcgen{
-		mod:      m,
-		specs:    ms,
-		pkg:      pkg,
-		fn:       fn,
-		pkgs:     map[string]*ir.Package{},
-		funcs:    map[funcKey]*ir.Func{},
-		paramEnv: map[string]symVal{},
+		mod:          m,
+		specs:        ms,
+		pkg:          pkg,
+		fn:           fn,
+		pkgs:         map[string]*ir.Package{},
+		funcs:        map[funcKey]*ir.Func{},
+		paramEnv:     map[string]symVal{},
+		epochHeaps:   map[int]map[string]fieldHeap{0: {}},
+		heapTypes:    map[string]string{},
+		modHeapCache: map[funcKey]bool{},
 	}
 	for pi := range m.Prog.Packages {
 		p := &m.Prog.Packages[pi]
@@ -123,7 +147,7 @@ func buildFuncPlan(m *module.Module, ms *ModuleSpecs, pkg *ir.Package, fn *ir.Fu
 
 	v.writePrelude()
 
-	st := &symState{vars: map[string]symVal{}}
+	st := &symState{vars: map[string]symVal{}, heaps: map[string]fieldHeap{}}
 	for _, pa := range fn.Params {
 		sv := v.freshSym(pa.Name, pa.Type, &st.pc)
 		st.vars[pa.Name] = sv
@@ -154,17 +178,34 @@ func buildFuncPlan(m *module.Module, ms *ModuleSpecs, pkg *ir.Package, fn *ir.Fu
 	}
 }
 
+func (v *vcgen) curPkg() *ir.Package {
+	if v.specPkg != nil {
+		return v.specPkg
+	}
+	return v.pkg
+}
+
+func (v *vcgen) resolveType(pkg *ir.Package, t string) string {
+	if t == "i64" || t == "bool" || t == "bytes" {
+		return t
+	}
+	if r, err := check.Resolve(pkg, t, v.pkgs); err == nil {
+		return r
+	}
+	return t
+}
+
 func (v *vcgen) checkSupported() string {
 	for _, pa := range v.fn.Params {
 		if !isSupportedType(pa.Type) {
-			return "pointer/struct parameter: " + pa.Type
+			return "unsupported parameter type: " + pa.Type
 		}
 	}
 	if !isSupportedType(v.fn.Result) {
-		return "pointer/struct return: " + v.fn.Result
+		return "unsupported return type: " + v.fn.Result
 	}
 	if v.fn.Result2 != "" && !isSupportedType(v.fn.Result2) {
-		return "pointer/struct second return: " + v.fn.Result2
+		return "unsupported second return type: " + v.fn.Result2
 	}
 	var reason string
 	checkNode := func(n *ir.Node) {
@@ -174,40 +215,25 @@ func (v *vcgen) checkSupported() string {
 		switch n.Op {
 		case "var", "var2":
 			if !isSupportedType(n.Type) {
-				reason = "pointer/struct local: " + n.Type
+				reason = "unsupported local type: " + n.Type
 				return
 			}
 			if n.Two != nil && n.Two.Type != "" && !isSupportedType(n.Two.Type) {
-				reason = "pointer/struct local: " + n.Two.Type
+				reason = "unsupported local type: " + n.Two.Type
 				return
 			}
-		case "field", "setfield":
-			reason = "struct field access"
 		case "load8", "load16", "load32", "load64", "store8", "store16", "store32", "store64":
 			reason = "raw memory " + n.Op
 		case "syscall":
 			reason = "syscall"
-		case "bytes", "ptr", "strptr", "strlen", "sizeof", "bswap16", "bswap32", "bswap64", "cast":
+		case "bytes", "ptr", "strptr", "strlen", "sizeof", "bswap16", "bswap32", "bswap64":
 			reason = "low-level builtin: " + n.Op
-		case "ushr", "umulhi", "udiv", "urem":
+		case "cast":
+			if n.Arg == nil || n.Arg.Op != "int" || n.Arg.Int != 0 || !strings.HasPrefix(n.Type, "*") {
+				reason = "low-level builtin: cast"
+			}
+		case "umulhi":
 			reason = "unsigned builtin: " + n.Op
-		case "or", "xor", "bnot":
-			reason = "bitwise op: " + n.Op
-		case "shl", "shr":
-			if _, ok := foldConstInt(n, v.pkgs, v.pkg); !ok {
-				if n.Op == "shr" {
-					if c, ok := foldConstInt(n.Right, v.pkgs, v.pkg); ok && c >= 0 && c <= 62 {
-						return
-					}
-				}
-				reason = "bitwise shift: " + n.Op
-			}
-		case "and":
-			if _, ok := foldConstInt(n, v.pkgs, v.pkg); !ok {
-				if _, ok := pow2Mask(n.Right, v.pkgs, v.pkg); !ok {
-					reason = "bitwise and"
-				}
-			}
 		case "call":
 			calleePkg := n.Pkg
 			if calleePkg == "" {
@@ -220,12 +246,12 @@ func (v *vcgen) checkSupported() string {
 			}
 			for _, pa := range cf.Params {
 				if !isSupportedType(pa.Type) {
-					reason = "callee takes pointer/struct: " + calleePkg + "." + n.Func
+					reason = "callee unsupported param: " + calleePkg + "." + n.Func
 					return
 				}
 			}
 			if !isSupportedType(cf.Result) {
-				reason = "callee returns pointer/struct: " + calleePkg + "." + n.Func
+				reason = "callee unsupported result: " + calleePkg + "." + n.Func
 				return
 			}
 		}
@@ -242,7 +268,7 @@ func (v *vcgen) checkSupported() string {
 }
 
 func isSupportedType(t string) bool {
-	return t == "i64" || t == "bool" || t == "bytes"
+	return t == "i64" || t == "bool" || t == "bytes" || strings.HasPrefix(t, "*")
 }
 
 func (v *vcgen) writePrelude() {
@@ -252,6 +278,8 @@ func (v *vcgen) writePrelude() {
 	v.decls.WriteString("(define-fun ovid_mod ((a Int) (b Int)) Int (- a (* (ovid_div a b) b)))\n")
 	v.decls.WriteString("(define-fun ovid_u64 ((x Int)) Int (ite (< x 0) (+ x 18446744073709551616) x))\n")
 	v.decls.WriteString("(define-fun ovid_wrap_i64 ((x Int)) Int (- (mod (+ x 9223372036854775808) 18446744073709551616) 9223372036854775808))\n")
+	v.decls.WriteString("(define-fun ovid_i2bv ((x Int)) (_ BitVec 64) ((_ int2bv 64) x))\n")
+	v.decls.WriteString("(define-fun ovid_bv2i ((b (_ BitVec 64))) Int (ite (bvslt b (_ bv0 64)) (- (bv2nat b) 18446744073709551616) (bv2nat b)))\n")
 }
 
 func (v *vcgen) nextID() int {
@@ -273,23 +301,28 @@ func sanitizeSMT(s string) string {
 }
 
 func (v *vcgen) freshSym(hint, typ string, pc *[]string) symVal {
+	typ = v.resolveType(v.curPkg(), typ)
 	id := v.nextID()
 	base := fmt.Sprintf("v_%s_%d", sanitizeSMT(hint), id)
-	switch typ {
-	case "i64":
+	switch {
+	case typ == "i64":
 		fmt.Fprintf(&v.decls, "(declare-const %s Int)\n", base)
 		*pc = append(*pc, fmt.Sprintf("(ovid_in_i64 %s)", base))
 		return symVal{typ: "i64", smt: base}
-	case "bool":
+	case typ == "bool":
 		fmt.Fprintf(&v.decls, "(declare-const %s Bool)\n", base)
 		return symVal{typ: "bool", smt: base}
-	case "bytes":
+	case typ == "bytes":
 		arr := base + "_arr"
 		ln := base + "_len"
 		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", arr)
 		fmt.Fprintf(&v.decls, "(declare-const %s Int)\n", ln)
 		*pc = append(*pc, fmt.Sprintf("(>= %s 0)", ln), fmt.Sprintf("(<= %s %s)", ln, i64MaxStr))
 		return symVal{typ: "bytes", b: bytesVal{arr: arr, off: "0", len: ln}}
+	case strings.HasPrefix(typ, "*"):
+		fmt.Fprintf(&v.decls, "(declare-const %s Int)\n", base)
+		*pc = append(*pc, fmt.Sprintf("(>= %s 0)", base))
+		return symVal{typ: typ, smt: base}
 	default:
 		v.skip = "unsupported type: " + typ
 		return symVal{}
@@ -297,10 +330,10 @@ func (v *vcgen) freshSym(hint, typ string, pc *[]string) symVal {
 }
 
 func (v *vcgen) recordWatch(label string, sv symVal) {
-	switch sv.typ {
-	case "i64", "bool":
+	switch {
+	case sv.typ == "i64" || sv.typ == "bool" || strings.HasPrefix(sv.typ, "*"):
 		v.watch = append(v.watch, watchVar{label: label, smt: sv.smt})
-	case "bytes":
+	case sv.typ == "bytes":
 		v.watch = append(v.watch, watchVar{label: "len(" + label + ")", smt: sv.b.len})
 	}
 }
@@ -523,6 +556,50 @@ func (v *vcgen) execStmts(stmts []*ir.Node, st *symState) (out *symState, breaks
 				v.recordWatch(s.Two.Name, r2)
 			}
 
+		case "setfield":
+			if s.Base == nil {
+				v.skip = "malformed setfield"
+				return nil, nil, nil, false
+			}
+			base, ok := v.evalExpr(s.Base, cur, true)
+			if !ok {
+				return nil, nil, nil, false
+			}
+			if !strings.HasPrefix(base.typ, "*") {
+				v.skip = "setfield on non-pointer: " + base.typ
+				return nil, nil, nil, false
+			}
+			v.addVC("null_deref", "null pointer dereference writing field ."+s.Name, cur,
+				fmt.Sprintf("(not (= %s 0))", base.smt),
+				watchVar{label: "ptr", smt: base.smt})
+			val, ok := v.evalExpr(s.Val, cur, true)
+			if !ok {
+				return nil, nil, nil, false
+			}
+			fk, fh, ok := v.ensureFieldHeap(cur, base.typ, s.Name)
+			if !ok {
+				return nil, nil, nil, false
+			}
+			switch fh.typ {
+			case "bytes":
+				newArr := fmt.Sprintf("heap_arr_%d", v.nextID())
+				newOff := fmt.Sprintf("heap_off_%d", v.nextID())
+				newLen := fmt.Sprintf("heap_len_%d", v.nextID())
+				fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int (Array Int Int)) (store %s %s %s))\n", newArr, fh.arr, base.smt, val.b.arr)
+				fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int Int) (store %s %s %s))\n", newOff, fh.off, base.smt, val.b.off)
+				fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int Int) (store %s %s %s))\n", newLen, fh.ln, base.smt, val.b.len)
+				fh.arr, fh.off, fh.ln = newArr, newOff, newLen
+			case "bool":
+				newSmt := fmt.Sprintf("heap_%d", v.nextID())
+				fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int Bool) (store %s %s %s))\n", newSmt, fh.smt, base.smt, val.smt)
+				fh.smt = newSmt
+			default:
+				newSmt := fmt.Sprintf("heap_%d", v.nextID())
+				fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int Int) (store %s %s %s))\n", newSmt, fh.smt, base.smt, val.smt)
+				fh.smt = newSmt
+			}
+			cur.heaps[fk] = fh
+
 		case "setbyte":
 			if s.Base == nil || s.Base.Base == nil {
 				v.skip = "malformed setbyte"
@@ -555,6 +632,16 @@ func (v *vcgen) execStmts(stmts []*ir.Node, st *symState) (out *symState, breaks
 				cur.vars[s.Base.Base.Name] = symVal{
 					typ: "bytes",
 					b:   bytesVal{arr: newArr, off: bval.b.off, len: bval.b.len},
+				}
+			} else if s.Base.Base.Op == "field" {
+				if basePtr, ok2 := v.evalExpr(s.Base.Base.Base, cur, false); ok2 {
+					if fk, fh, ok3 := v.ensureFieldHeap(cur, basePtr.typ, s.Base.Base.Name); ok3 && fh.typ == "bytes" {
+						updArr := fmt.Sprintf("heap_arr_%d", v.nextID())
+						fmt.Fprintf(&v.decls, "(define-fun %s () (Array Int (Array Int Int)) (store %s %s %s))\n",
+							updArr, fh.arr, basePtr.smt, newArr)
+						fh.arr = updArr
+						cur.heaps[fk] = fh
+					}
 				}
 			}
 
@@ -656,14 +743,195 @@ func filterOuterVars(s *symState, preVars map[string]symVal) *symState {
 	return cp
 }
 
+func (v *vcgen) declareEpochHeap(epoch int, fk, ft string) fieldHeap {
+	em := v.epochHeaps[epoch]
+	if em == nil {
+		em = map[string]fieldHeap{}
+		v.epochHeaps[epoch] = em
+	}
+	if fh, ok := em[fk]; ok {
+		return fh
+	}
+	base := fmt.Sprintf("heap_%s_e%d_%d", sanitizeSMT(fk), epoch, v.nextID())
+	var fh fieldHeap
+	fh.typ = ft
+	switch ft {
+	case "bytes":
+		fh.arr = base + "_arr"
+		fh.off = base + "_off"
+		fh.ln = base + "_len"
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int (Array Int Int)))\n", fh.arr)
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", fh.off)
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", fh.ln)
+	case "bool":
+		fh.smt = base
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Bool))\n", fh.smt)
+	default:
+		fh.smt = base
+		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", fh.smt)
+	}
+	em[fk] = fh
+	v.heapTypes[fk] = ft
+	return fh
+}
+
+func (v *vcgen) ensureFieldHeap(st *symState, ptrType, fieldName string) (string, fieldHeap, bool) {
+	ft, _, err := check.FieldType(ptrType, fieldName, v.pkgs)
+	if err != nil {
+		v.skip = err.Error()
+		return "", fieldHeap{}, false
+	}
+	fk := strings.TrimPrefix(ptrType, "*") + "." + fieldName
+	if fh, ok := st.heaps[fk]; ok {
+		return fk, fh, true
+	}
+	fh := v.declareEpochHeap(st.heapEpoch, fk, ft)
+	st.heaps[fk] = fh
+	return fk, fh, true
+}
+
+func (v *vcgen) heapForState(st *symState, fk, ft string) fieldHeap {
+	if fh, ok := st.heaps[fk]; ok {
+		return fh
+	}
+	fh := v.declareEpochHeap(st.heapEpoch, fk, ft)
+	st.heaps[fk] = fh
+	return fh
+}
+
+func (v *vcgen) havocAllHeaps(st *symState) {
+	v.heapEpochSeq++
+	st.heapEpoch = v.heapEpochSeq
+	newHeaps := make(map[string]fieldHeap, len(v.heapTypes))
+	for fk, ft := range v.heapTypes {
+		newHeaps[fk] = v.declareEpochHeap(st.heapEpoch, fk, ft)
+	}
+	st.heaps = newHeaps
+}
+
+func (v *vcgen) loopModifiesHeap(stmts []*ir.Node) bool {
+	mod := false
+	for _, s := range stmts {
+		if s == nil {
+			continue
+		}
+		s.Walk(func(n *ir.Node) {
+			if n == nil || mod {
+				return
+			}
+			switch n.Op {
+			case "setfield", "store8", "store16", "store32", "store64", "syscall":
+				mod = true
+			case "setbyte":
+				if n.Base != nil && n.Base.Base != nil && n.Base.Base.Op == "field" {
+					mod = true
+				}
+			case "call":
+				cp := n.Pkg
+				if cp == "" {
+					cp = v.pkg.Path
+				}
+				if v.calleeModifiesHeap(funcKey{cp, n.Func}, map[funcKey]bool{}) {
+					mod = true
+				}
+			}
+		})
+		if mod {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *vcgen) calleeModifiesHeap(key funcKey, visited map[funcKey]bool) bool {
+	if m, ok := v.modHeapCache[key]; ok {
+		return m
+	}
+	if visited[key] {
+		return true
+	}
+	visited[key] = true
+	cf := v.funcs[key]
+	if cf == nil {
+		v.modHeapCache[key] = true
+		return true
+	}
+	mod := false
+	for _, s := range cf.Body {
+		if s == nil {
+			continue
+		}
+		s.Walk(func(n *ir.Node) {
+			if n == nil || mod {
+				return
+			}
+			switch n.Op {
+			case "setfield", "store8", "store16", "store32", "store64", "syscall":
+				mod = true
+			case "setbyte":
+				if n.Base != nil && n.Base.Base != nil && n.Base.Base.Op == "field" {
+					mod = true
+				}
+			case "call":
+				cp := n.Pkg
+				if cp == "" {
+					cp = key.pkg
+				}
+				if v.calleeModifiesHeap(funcKey{cp, n.Func}, visited) {
+					mod = true
+				}
+			}
+		})
+		if mod {
+			break
+		}
+	}
+	v.modHeapCache[key] = mod
+	return mod
+}
+
+func iteFieldHeap(cnd string, tH, eH fieldHeap) fieldHeap {
+	if tH == eH {
+		return tH
+	}
+	if tH.typ == "bytes" {
+		return fieldHeap{
+			typ: tH.typ,
+			arr: fmt.Sprintf("(ite %s %s %s)", cnd, tH.arr, eH.arr),
+			off: fmt.Sprintf("(ite %s %s %s)", cnd, tH.off, eH.off),
+			ln:  fmt.Sprintf("(ite %s %s %s)", cnd, tH.ln, eH.ln),
+		}
+	}
+	return fieldHeap{
+		typ: tH.typ,
+		smt: fmt.Sprintf("(ite %s %s %s)", cnd, tH.smt, eH.smt),
+	}
+}
+
 func (v *vcgen) mergeStates(preVars map[string]symVal, basePC []string, prePCLen int, cnd string, tOut, eOut *symState) *symState {
+	epoch := tOut.heapEpoch
+	if eOut.heapEpoch != epoch {
+		v.heapEpochSeq++
+		epoch = v.heapEpochSeq
+	}
 	out := &symState{
-		vars: make(map[string]symVal, len(preVars)),
-		pc:   append([]string(nil), basePC...),
+		vars:      make(map[string]symVal, len(preVars)),
+		heaps:     make(map[string]fieldHeap, len(v.heapTypes)),
+		heapEpoch: epoch,
+		pc:        append([]string(nil), basePC...),
 	}
 	// Preserve branch-local extra facts (e.g. byte range bounds learned in one arm) guarded by cnd.
-	tExtra := tOut.pc[prePCLen+1:]
-	eExtra := eOut.pc[prePCLen+1:]
+	var tExtra, eExtra []string
+	if prePCLen+1 <= len(tOut.pc) {
+		tExtra = tOut.pc[prePCLen+1:]
+	} else {
+		tExtra = tOut.pc
+	}
+	if prePCLen+1 <= len(eOut.pc) {
+		eExtra = eOut.pc[prePCLen+1:]
+	} else {
+		eExtra = eOut.pc
+	}
 	if len(tExtra) > 0 || len(eExtra) > 0 {
 		tConj := "true"
 		if len(tExtra) > 0 {
@@ -682,10 +950,10 @@ func (v *vcgen) mergeStates(preVars map[string]symVal, basePC []string, prePCLen
 			out.vars[k] = tv
 			continue
 		}
-		switch prev.typ {
-		case "i64", "bool":
+		switch {
+		case prev.typ == "i64" || prev.typ == "bool" || strings.HasPrefix(prev.typ, "*"):
 			out.vars[k] = symVal{typ: prev.typ, smt: fmt.Sprintf("(ite %s %s %s)", cnd, tv.smt, ev.smt)}
-		case "bytes":
+		case prev.typ == "bytes":
 			out.vars[k] = symVal{
 				typ: "bytes",
 				b: bytesVal{
@@ -695,6 +963,11 @@ func (v *vcgen) mergeStates(preVars map[string]symVal, basePC []string, prePCLen
 				},
 			}
 		}
+	}
+	for fk, ft := range v.heapTypes {
+		tH := v.heapForState(tOut, fk, ft)
+		eH := v.heapForState(eOut, fk, ft)
+		out.heaps[fk] = iteFieldHeap(cnd, tH, eH)
 	}
 	return out
 }
@@ -710,15 +983,18 @@ func equalSymVal(a, b symVal) bool {
 }
 
 func (v *vcgen) zeroVal(typ string, st *symState) symVal {
-	switch typ {
-	case "i64":
+	typ = v.resolveType(v.curPkg(), typ)
+	switch {
+	case typ == "i64":
 		return symVal{typ: "i64", smt: "0"}
-	case "bool":
+	case typ == "bool":
 		return symVal{typ: "bool", smt: "false"}
-	case "bytes":
+	case typ == "bytes":
 		arr := fmt.Sprintf("empty_arr_%d", v.nextID())
 		fmt.Fprintf(&v.decls, "(declare-const %s (Array Int Int))\n", arr)
 		return symVal{typ: "bytes", b: bytesVal{arr: arr, off: "0", len: "0"}}
+	case strings.HasPrefix(typ, "*"):
+		return symVal{typ: typ, smt: "0"}
 	default:
 		v.skip = "unsupported zero type: " + typ
 		return symVal{}
@@ -767,11 +1043,16 @@ func (v *vcgen) execReturn(s *ir.Node, st *symState) error {
 
 func (v *vcgen) checkEnsures(fs *FuncSpec, st *symState, res symVal, errRes *symVal) error {
 	specState := &symState{
-		vars: make(map[string]symVal, len(v.paramEnv)+2),
-		pc:   append([]string(nil), st.pc...),
+		vars:      make(map[string]symVal, len(v.paramEnv)+2),
+		heaps:     make(map[string]fieldHeap, len(st.heaps)),
+		heapEpoch: st.heapEpoch,
+		pc:        append([]string(nil), st.pc...),
 	}
 	for k, val := range v.paramEnv {
 		specState.vars[k] = val
+	}
+	for fk, fh := range st.heaps {
+		specState.heaps[fk] = fh
 	}
 	specState.vars["result"] = res
 	if errRes != nil {
@@ -811,9 +1092,13 @@ func (v *vcgen) execWhile(s *ir.Node, st *symState) (*symState, bool) {
 
 	// Collect outer locals modified inside the loop body.
 	modNames := collectModVars(s.Body, st.vars)
+	modHeap := v.loopModifiesHeap(s.Body)
 
 	// 2. Consecution (inductive step): havoc modified vars, assume invariants.
 	stepState := st.clone()
+	if modHeap {
+		v.havocAllHeaps(stepState)
+	}
 	stepWatchSaved := v.watch
 	for _, name := range modNames {
 		oldVal := st.vars[name]
@@ -863,6 +1148,9 @@ func (v *vcgen) execWhile(s *ir.Node, st *symState) (*symState, bool) {
 
 	// 3. Post-loop state: fresh havoc of modified vars, assume invariants && !cond (or break states).
 	postNormal := st.clone()
+	if modHeap {
+		v.havocAllHeaps(postNormal)
+	}
 	for _, name := range modNames {
 		oldVal := st.vars[name]
 		hv := v.freshSym("post_"+name, oldVal.typ, &postNormal.pc)
@@ -896,9 +1184,19 @@ func (v *vcgen) execWhile(s *ir.Node, st *symState) (*symState, bool) {
 func (v *vcgen) disjoinStates(outer map[string]symVal, states []*symState) *symState {
 	tag := fmt.Sprintf("loop_exit_%d", v.nextID())
 	fmt.Fprintf(&v.decls, "(declare-const %s Int)\n", tag)
+	epoch := states[0].heapEpoch
+	for _, st := range states[1:] {
+		if st.heapEpoch != epoch {
+			v.heapEpochSeq++
+			epoch = v.heapEpochSeq
+			break
+		}
+	}
 	out := &symState{
-		vars: make(map[string]symVal, len(outer)),
-		pc:   []string{fmt.Sprintf("(and (>= %s 0) (< %s %d))", tag, tag, len(states))},
+		vars:      make(map[string]symVal, len(outer)),
+		heaps:     make(map[string]fieldHeap, len(v.heapTypes)),
+		heapEpoch: epoch,
+		pc:        []string{fmt.Sprintf("(and (>= %s 0) (< %s %d))", tag, tag, len(states))},
 	}
 	var disjs []string
 	for i, st := range states {
@@ -913,10 +1211,10 @@ func (v *vcgen) disjoinStates(outer map[string]symVal, states []*symState) *symS
 				continue
 			}
 			cnd := fmt.Sprintf("(= %s %d)", tag, i)
-			switch prev.typ {
-			case "i64", "bool":
+			switch {
+			case prev.typ == "i64" || prev.typ == "bool" || strings.HasPrefix(prev.typ, "*"):
 				curExpr = symVal{typ: prev.typ, smt: fmt.Sprintf("(ite %s %s %s)", cnd, si.smt, curExpr.smt)}
-			case "bytes":
+			case prev.typ == "bytes":
 				curExpr = symVal{
 					typ: "bytes",
 					b: bytesVal{
@@ -928,6 +1226,15 @@ func (v *vcgen) disjoinStates(outer map[string]symVal, states []*symState) *symS
 			}
 		}
 		out.vars[name] = curExpr
+	}
+	for fk, ft := range v.heapTypes {
+		curHeap := v.heapForState(states[len(states)-1], fk, ft)
+		for i := len(states) - 2; i >= 0; i-- {
+			siH := v.heapForState(states[i], fk, ft)
+			cnd := fmt.Sprintf("(= %s %d)", tag, i)
+			curHeap = iteFieldHeap(cnd, siH, curHeap)
+		}
+		out.heaps[fk] = curHeap
 	}
 	return out
 }
@@ -1124,6 +1431,51 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 		}
 		return symVal{typ: "i64", smt: fmt.Sprintf("(%s %s %s)", fnName, l, r)}, true
 
+	case "cast":
+		if n.Arg != nil && n.Arg.Op == "int" && n.Arg.Int == 0 && strings.HasPrefix(n.Type, "*") {
+			return symVal{typ: v.resolveType(v.curPkg(), n.Type), smt: "0"}, true
+		}
+		v.skip = "unsupported cast"
+		return symVal{}, false
+
+	case "field":
+		base, ok := v.evalExpr(n.Base, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		if !strings.HasPrefix(base.typ, "*") {
+			v.skip = "field on non-pointer: " + base.typ
+			return symVal{}, false
+		}
+		if emitChecks {
+			v.addVC("null_deref", "null pointer dereference reading field ."+n.Name, st,
+				fmt.Sprintf("(not (= %s 0))", base.smt),
+				watchVar{label: "ptr", smt: base.smt})
+		}
+		_, fh, ok := v.ensureFieldHeap(st, base.typ, n.Name)
+		if !ok {
+			return symVal{}, false
+		}
+		switch fh.typ {
+		case "bytes":
+			arr := fmt.Sprintf("(select %s %s)", fh.arr, base.smt)
+			off := fmt.Sprintf("(select %s %s)", fh.off, base.smt)
+			ln := fmt.Sprintf("(select %s %s)", fh.ln, base.smt)
+			st.pc = append(st.pc, fmt.Sprintf("(>= %s 0)", ln), fmt.Sprintf("(<= %s %s)", ln, i64MaxStr))
+			return symVal{typ: "bytes", b: bytesVal{arr: arr, off: off, len: ln}}, true
+		case "bool":
+			sel := fmt.Sprintf("(select %s %s)", fh.smt, base.smt)
+			return symVal{typ: "bool", smt: sel}, true
+		default:
+			sel := fmt.Sprintf("(select %s %s)", fh.smt, base.smt)
+			if fh.typ == "i64" {
+				st.pc = append(st.pc, fmt.Sprintf("(ovid_in_i64 %s)", sel))
+			} else if strings.HasPrefix(fh.typ, "*") {
+				st.pc = append(st.pc, fmt.Sprintf("(>= %s 0)", sel))
+			}
+			return symVal{typ: fh.typ, smt: sel}, true
+		}
+
 	case "shl", "shr", "ushr":
 		if c, ok := foldConstInt(n, v.pkgs, v.pkg); ok {
 			return symVal{typ: "i64", smt: smtInt(c)}, true
@@ -1137,8 +1489,17 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 				return symVal{typ: "i64", smt: fmt.Sprintf("(div %s %d)", l, int64(1)<<uint(c))}, true
 			}
 		}
-		v.skip = "unsupported shift: " + n.Op
-		return symVal{}, false
+		l, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		r, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		bvOp := map[string]string{"shl": "bvshl", "shr": "bvashr", "ushr": "bvlshr"}[n.Op]
+		res := fmt.Sprintf("(ovid_bv2i (%s %s (bvand %s (_ bv63 64))))", bvOp, toBV(l), toBV(r))
+		return symVal{typ: "i64", smt: res}, true
 
 	case "and":
 		if c, ok := foldConstInt(n, v.pkgs, v.pkg); ok {
@@ -1151,8 +1512,55 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 			}
 			return symVal{typ: "i64", smt: fmt.Sprintf("(mod %s %d)", l, m)}, true
 		}
-		v.skip = "unsupported bitwise and"
-		return symVal{}, false
+		l, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		r, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		return symVal{typ: "i64", smt: fmt.Sprintf("(ovid_bv2i (bvand %s %s))", toBV(l), toBV(r))}, true
+
+	case "or", "xor":
+		l, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		r, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		bvOp := map[string]string{"or": "bvor", "xor": "bvxor"}[n.Op]
+		return symVal{typ: "i64", smt: fmt.Sprintf("(ovid_bv2i (%s %s %s))", bvOp, toBV(l), toBV(r))}, true
+
+	case "bnot":
+		a, ok := v.evalInt(n.Arg, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		return symVal{typ: "i64", smt: fmt.Sprintf("(- (- 1) %s)", a)}, true
+
+	case "udiv", "urem":
+		l, ok := v.evalInt(n.Left, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		r, ok := v.evalInt(n.Right, st, emitChecks)
+		if !ok {
+			return symVal{}, false
+		}
+		if emitChecks {
+			v.addVC("div_zero", fmt.Sprintf("unsigned division by zero on %s", n.Op), st,
+				fmt.Sprintf("(not (= %s 0))", r),
+				watchVar{label: "lhs", smt: l},
+				watchVar{label: "rhs", smt: r})
+		}
+		bvOp := "bvudiv"
+		if n.Op == "urem" {
+			bvOp = "bvurem"
+		}
+		return symVal{typ: "i64", smt: fmt.Sprintf("(ovid_bv2i (%s %s %s))", bvOp, toBV(l), toBV(r))}, true
 
 	case "eq", "ne", "lt", "le", "gt", "ge", "ult":
 		l, ok := v.evalExpr(n.Left, st, emitChecks)
@@ -1164,10 +1572,27 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 			return symVal{}, false
 		}
 		switch n.Op {
-		case "eq":
+		case "eq", "ne":
+			if l.typ == "i64" && r.typ == "i64" {
+				_, lBV := unwrapBV(l.smt)
+				_, rBV := unwrapBV(r.smt)
+				if lBV || rBV {
+					eqExpr := fmt.Sprintf("(= %s %s)", toBV(l.smt), toBV(r.smt))
+					if !lBV {
+						eqExpr = fmt.Sprintf("(and (ovid_in_i64 %s) %s)", l.smt, eqExpr)
+					} else if !rBV {
+						eqExpr = fmt.Sprintf("(and (ovid_in_i64 %s) %s)", r.smt, eqExpr)
+					}
+					if n.Op == "ne" {
+						return symVal{typ: "bool", smt: fmt.Sprintf("(not %s)", eqExpr)}, true
+					}
+					return symVal{typ: "bool", smt: eqExpr}, true
+				}
+			}
+			if n.Op == "ne" {
+				return symVal{typ: "bool", smt: fmt.Sprintf("(not (= %s %s))", l.smt, r.smt)}, true
+			}
 			return symVal{typ: "bool", smt: fmt.Sprintf("(= %s %s)", l.smt, r.smt)}, true
-		case "ne":
-			return symVal{typ: "bool", smt: fmt.Sprintf("(not (= %s %s))", l.smt, r.smt)}, true
 		case "lt":
 			return symVal{typ: "bool", smt: fmt.Sprintf("(< %s %s)", l.smt, r.smt)}, true
 		case "le":
@@ -1191,6 +1616,9 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 		if !ok {
 			return symVal{}, false
 		}
+		if len(rhsState.pc) > len(st.pc)+1 {
+			st.pc = append(st.pc, fmt.Sprintf("(=> %s %s)", l, andAll(rhsState.pc[len(st.pc)+1:])))
+		}
 		return symVal{typ: "bool", smt: fmt.Sprintf("(and %s %s)", l, r)}, true
 
 	case "lor":
@@ -1203,6 +1631,9 @@ func (v *vcgen) evalExpr(n *ir.Node, st *symState, emitChecks bool) (symVal, boo
 		r, ok := v.evalBool(n.Right, rhsState, emitChecks)
 		if !ok {
 			return symVal{}, false
+		}
+		if len(rhsState.pc) > len(st.pc)+1 {
+			st.pc = append(st.pc, fmt.Sprintf("(=> (not %s) %s)", l, andAll(rhsState.pc[len(st.pc)+1:])))
 		}
 		return symVal{typ: "bool", smt: fmt.Sprintf("(or %s %s)", l, r)}, true
 
@@ -1339,12 +1770,21 @@ func (v *vcgen) evalCallCommon(n *ir.Node, st *symState) (symVal, symVal, bool) 
 		argVals[i] = av
 	}
 	calleeEnv := &symState{
-		vars: make(map[string]symVal, len(cf.Params)+2),
-		pc:   append([]string(nil), st.pc...),
+		vars:      make(map[string]symVal, len(cf.Params)+2),
+		heaps:     make(map[string]fieldHeap, len(st.heaps)),
+		heapEpoch: st.heapEpoch,
+		pc:        append([]string(nil), st.pc...),
 	}
 	for i, pa := range cf.Params {
 		calleeEnv.vars[pa.Name] = argVals[i]
 	}
+	for fk, fh := range st.heaps {
+		calleeEnv.heaps[fk] = fh
+	}
+	prevSpecPkg := v.specPkg
+	v.specPkg = v.pkgs[pkgPath]
+	defer func() { v.specPkg = prevSpecPkg }()
+
 	cfs := v.specs.Funcs[cf]
 	if cfs != nil {
 		for _, req := range cfs.Requires {
@@ -1353,6 +1793,14 @@ func (v *vcgen) evalCallCommon(n *ir.Node, st *symState) (symVal, symVal, bool) 
 				return symVal{}, symVal{}, false
 			}
 			v.addSpecVC("requires", req, fmt.Sprintf("precondition of %s: @requires %s", cf.Name, req.Raw), st, cond)
+		}
+	}
+	if v.calleeModifiesHeap(funcKey{pkgPath, cf.Name}, map[funcKey]bool{}) {
+		v.havocAllHeaps(st)
+		calleeEnv.heapEpoch = st.heapEpoch
+		calleeEnv.heaps = make(map[string]fieldHeap, len(st.heaps))
+		for fk, fh := range st.heaps {
+			calleeEnv.heaps[fk] = fh
 		}
 	}
 	r1 := v.freshSym("call_"+cf.Name, cf.Result, &st.pc)
@@ -1374,6 +1822,34 @@ func (v *vcgen) evalCallCommon(n *ir.Node, st *symState) (symVal, symVal, bool) 
 		}
 	}
 	return r1, r2, true
+}
+
+func unwrapBV(smt string) (string, bool) {
+	const pre = "(ovid_bv2i "
+	if strings.HasPrefix(smt, pre) && strings.HasSuffix(smt, ")") {
+		depth := 0
+		for i := 0; i < len(smt)-1; i++ {
+			if smt[i] == '(' {
+				depth++
+			} else if smt[i] == ')' {
+				depth--
+				if depth == 0 {
+					return "", false
+				}
+			}
+		}
+		if depth == 1 {
+			return smt[len(pre) : len(smt)-1], true
+		}
+	}
+	return "", false
+}
+
+func toBV(smt string) string {
+	if inner, ok := unwrapBV(smt); ok {
+		return inner
+	}
+	return fmt.Sprintf("(ovid_i2bv %s)", smt)
 }
 
 func andAll(parts []string) string {
