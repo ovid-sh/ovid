@@ -574,4 +574,88 @@ func main(io *ovid/io.Cap) i64 {
 			t.Fatalf("expected no binary written on spec failure, stat err=%v", err)
 		}
 	})
+
+	t.Run("partial_func_elides_safe_stmt_traps_unsafe_stmt", func(t *testing.T) {
+		needZ3(t)
+		src := `package demo
+import ovid/io
+
+const Weights [4]i64 = {1, 2, 3, 4}
+
+func Mixed(s bytes, x i64, trap bool) i64 {
+  var acc i64 = 0
+  if len(s) > 0 {
+    var b i64 = s[0]
+    if b >= 0 && b < 4 {
+      acc = Weights[b] + 10
+    }
+  }
+  if trap {
+    return x + 1
+  }
+  return acc
+}
+
+func main(io *ovid/io.Cap) i64 {
+  if ovid/io.Argc(io) > 1 {
+    return Mixed("a", 9223372036854775807, true)
+  }
+  var r i64 = Mixed("\x02", 0, false)
+  ovid/io.PrintInt(io, r)
+  return 0
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": src})
+		defOut := filepath.Join(t.TempDir(), "def.bin")
+		elideOut := filepath.Join(t.TempDir(), "elide.bin")
+
+		var defBuf bytes.Buffer
+		if code := Build(dir, defOut, &defBuf); code != ExitOK {
+			t.Fatalf("default Build exit=%d, out:\n%s", code, defBuf.String())
+		}
+		defSum := last(t, defBuf.String())
+
+		var elideBuf bytes.Buffer
+		if code := BuildWith(dir, BuildOpts{Out: elideOut, VerifyElide: true}, &elideBuf); code != ExitOK {
+			t.Fatalf("BuildWith --verify-elide exit=%d, out:\n%s", code, elideBuf.String())
+		}
+		elideSum := last(t, elideBuf.String())
+		ve := elideSum["verify_elide"].(map[string]any)
+		t.Logf("partial func verify_elide: %v", ve)
+
+		for _, fn := range ve["elided_funcs"].([]any) {
+			if fn.(string) == "fn:demo.Mixed" {
+				t.Fatalf("refuted fn:demo.Mixed must NOT be in elided_funcs: %v", ve["elided_funcs"])
+			}
+		}
+		if elidedStmts := int(ve["elided_stmts"].(float64)); elidedStmts <= 0 {
+			t.Fatalf("expected elided_stmts > 0 for Mixed safe statements, got %d", elidedStmts)
+		}
+		if elidedChecks := int(ve["elided_checks"].(float64)); elidedChecks <= 0 {
+			t.Fatalf("expected elided_checks > 0, got %d", elidedChecks)
+		}
+		defBytes := int(defSum["bytes"].(float64))
+		elideBytes := int(elideSum["bytes"].(float64))
+		if elideBytes >= defBytes {
+			t.Fatalf("expected elided binary (%d B) < default binary (%d B)", elideBytes, defBytes)
+		}
+
+		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			return
+		}
+		gotDef, err := exec.Command(defOut).Output()
+		if err != nil {
+			t.Fatalf("run default binary: %v", err)
+		}
+		gotElide, err := exec.Command(elideOut).Output()
+		if err != nil {
+			t.Fatalf("run elided binary: %v", err)
+		}
+		if string(gotDef) != "13" || string(gotElide) != string(gotDef) {
+			t.Fatalf("stdout mismatch: default=%q elided=%q", gotDef, gotElide)
+		}
+		if err := exec.Command(elideOut, "trap").Run(); err == nil {
+			t.Fatalf("expected unproved statement in Mixed to trap on overflow")
+		}
+	})
 }

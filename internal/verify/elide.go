@@ -7,11 +7,14 @@ import (
 	"ovid/internal/module"
 )
 
-// ElisionPlan records which reachable functions may soundly elide runtime
-// overflow and bounds checks, along with verification tallies.
+// ElisionPlan records which reachable functions or individual statements may
+// soundly elide runtime overflow and bounds checks, along with verification
+// tallies.
 type ElisionPlan struct {
-	Funcs       map[string]bool // fn.ID -> safe to elide
+	Funcs       map[string]bool // fn.ID -> entire func safe to elide
+	Stmts       map[string]bool // st.ID -> individual stmt safe to elide (in non-elided funcs)
 	ElidedFuncs []string        // sorted fn.IDs in Funcs
+	ElidedStmts int             // count of individually elided statement IDs
 	Proved      int
 	Refuted     int
 	Unknown     int
@@ -106,6 +109,7 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 
 	plan := &ElisionPlan{
 		Funcs: map[string]bool{},
+		Stmts: map[string]bool{},
 	}
 
 	// Map module funcs (which ms keys on and vcgen verifies) and run verification
@@ -133,8 +137,10 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 	}
 
 	bodyProved := map[string]bool{}
+	resultsByKey := map[string]FuncResult{}
 	for i, res := range results {
 		key := targetKeys[i]
+		resultsByKey[key] = res
 		switch res.Status {
 		case "proved":
 			plan.Proved++
@@ -148,6 +154,20 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 		}
 	}
 
+	isAxiomFree := func(key string) bool {
+		for ck := range callees[key] {
+			pair, exists := keyToMod[ck]
+			if !exists {
+				continue
+			}
+			sp := ms.Funcs[pair.fn]
+			if sp != nil && len(sp.Ensures) > 0 && !bodyProved[ck] {
+				return false
+			}
+		}
+		return true
+	}
+
 	// Fixed-point axiom-free closure: a proved body calling a callee whose
 	// @ensures was NOT proved cannot rely on that unverified axiom for elision.
 	for changed := true; changed; {
@@ -156,17 +176,9 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 			if !ok {
 				continue
 			}
-			for ck := range callees[key] {
-				pair, exists := keyToMod[ck]
-				if !exists {
-					continue
-				}
-				sp := ms.Funcs[pair.fn]
-				if sp != nil && len(sp.Ensures) > 0 && !bodyProved[ck] {
-					bodyProved[key] = false
-					changed = true
-					break
-				}
+			if !isAxiomFree(key) {
+				bodyProved[key] = false
+				changed = true
 			}
 		}
 	}
@@ -207,16 +219,64 @@ func ComputeElisions(m *module.Module, ms *ModuleSpecs, prog *ir.Program, rootKe
 	}
 
 	for key, ok := range safe {
-		if !ok {
+		if ok {
+			fn := keyToMod[key].fn
+			if fn.ID != "" {
+				plan.Funcs[fn.ID] = true
+				plan.ElidedFuncs = append(plan.ElidedFuncs, fn.ID)
+			}
 			continue
 		}
-		fn := keyToMod[key].fn
-		if fn.ID == "" {
-			continue
-		}
-		plan.Funcs[fn.ID] = true
-		plan.ElidedFuncs = append(plan.ElidedFuncs, fn.ID)
 	}
+
+	// Per-statement elision for non-elided reachable functions: a proved
+	// overflow/bounds statement is safe to elide when the function was not
+	// skipped, relies on no unproved callee @ensures axioms, has satisfied
+	// preconditions at all reachable callers, and has no refuted/unknown
+	// ghost assumptions (invariant/assert/requires).
+	for _, key := range targetKeys {
+		if safe[key] {
+			continue
+		}
+		res := resultsByKey[key]
+		if res.Status == "skipped" || len(res.ProvedStmts) == 0 {
+			continue
+		}
+		if !isAxiomFree(key) || hasUncheckedAssumptionFailure(res.Failures) {
+			continue
+		}
+		sp := ms.Funcs[keyToMod[key].fn]
+		if sp != nil && len(sp.Requires) > 0 {
+			if key == rootKey {
+				continue
+			}
+			allSafe := true
+			for caller := range callers[key] {
+				if !safe[caller] {
+					allSafe = false
+					break
+				}
+			}
+			if !allSafe {
+				continue
+			}
+		}
+		for _, stID := range res.ProvedStmts {
+			plan.Stmts[stID] = true
+		}
+	}
+
+	plan.ElidedStmts = len(plan.Stmts)
 	sort.Strings(plan.ElidedFuncs)
 	return plan, nil
+}
+
+func hasUncheckedAssumptionFailure(failures []CheckFailure) bool {
+	for _, f := range failures {
+		switch f.Kind {
+		case "invariant_init", "invariant_step", "assert", "requires":
+			return true
+		}
+	}
+	return false
 }

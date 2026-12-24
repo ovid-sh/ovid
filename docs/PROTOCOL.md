@@ -269,8 +269,9 @@ When `--verify-elide` is passed (with optional `--verify-timeout MS|D`,
 `--jobs N`, `--no-cache` or `OVID_NO_CACHE=1`, and `--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
 overflow and bounds checks in functions whose bodies are proved without
 unproved `@ensures` axioms and whose `@requires` (if any) are proved at all
-reachable call sites, adding `"verify_elide":{"elided_funcs":[...],
-"elided_checks":N,"proved":N,"refuted":N,"unknown":N,"skipped":N,"ms":N}` to
+reachable call sites (as well as individually proved statements in non-skipped
+functions whose assumptions hold), adding `"verify_elide":{"elided_funcs":[...],
+"elided_stmts":N,"elided_checks":N,"proved":N,"refuted":N,"unknown":N,"skipped":N,"ms":N}` to
 the receipt (default `build` is unchanged).
 
 `syscalls` are the numbers (Linux x86-64) of the system calls the program

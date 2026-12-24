@@ -48,13 +48,36 @@ type CheckFailure struct {
 
 // FuncResult is the verification verdict for a single function.
 type FuncResult struct {
-	Fact       string         `json:"fact"`
-	Func       string         `json:"func"`
-	Status     string         `json:"status"` // "proved", "refuted", "unknown", "skipped"
-	Checks     int            `json:"checks"`
-	Failures   []CheckFailure `json:"failures,omitempty"`
-	SkipReason string         `json:"skip_reason,omitempty"`
-	MS         int64          `json:"ms"`
+	Fact        string         `json:"fact"`
+	Func        string         `json:"func"`
+	Status      string         `json:"status"` // "proved", "refuted", "unknown", "skipped"
+	Checks      int            `json:"checks"`
+	Failures    []CheckFailure `json:"failures,omitempty"`
+	SkipReason  string         `json:"skip_reason,omitempty"`
+	MS          int64          `json:"ms"`
+	ProvedStmts []string       `json:"-"`
+}
+
+func computeProvedStmts(plan *funcPlan, failures []CheckFailure) []string {
+	failedStmt := make(map[string]bool, len(failures))
+	for _, f := range failures {
+		if f.StmtID != "" {
+			failedStmt[f.StmtID] = true
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, item := range plan.vcs {
+		if item.stmtID == "" || failedStmt[item.stmtID] || seen[item.stmtID] {
+			continue
+		}
+		if item.kind == "overflow" || item.kind == "bounds" {
+			seen[item.stmtID] = true
+			out = append(out, item.stmtID)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // FindZ3 locates a z3 executable on PATH, via OVID_Z3, or in /nix/store.
@@ -177,12 +200,13 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 			job.cacheKey = planCacheKey(z3ID, timeoutMS, job.plan)
 			if cr, hit := loadCacheEntry(cacheDir, job.cacheKey); hit {
 				results[job.idx] = FuncResult{
-					Fact:     "verify",
-					Func:     job.fnID,
-					Status:   cr.Status,
-					Checks:   cr.Checks,
-					Failures: cr.Failures,
-					MS:       0,
+					Fact:        "verify",
+					Func:        job.fnID,
+					Status:      cr.Status,
+					Checks:      cr.Checks,
+					Failures:    cr.Failures,
+					MS:          0,
+					ProvedStmts: cr.ProvedStmts,
 				}
 				continue
 			}
@@ -268,19 +292,22 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 					}
 					status = "unknown"
 				}
+				provedStmts := computeProvedStmts(job.plan, failures)
 				results[job.idx] = FuncResult{
-					Fact:     "verify",
-					Func:     job.fnID,
-					Status:   status,
-					Checks:   len(job.plan.vcs),
-					Failures: failures,
-					MS:       time.Since(jt0).Milliseconds(),
+					Fact:        "verify",
+					Func:        job.fnID,
+					Status:      status,
+					Checks:      len(job.plan.vcs),
+					Failures:    failures,
+					MS:          time.Since(jt0).Milliseconds(),
+					ProvedStmts: provedStmts,
 				}
 				if cacheEnabled && job.cacheKey != "" {
 					saveCacheEntry(cacheDir, job.cacheKey, cachedResult{
-						Status:   status,
-						Checks:   len(job.plan.vcs),
-						Failures: failures,
+						Status:      status,
+						Checks:      len(job.plan.vcs),
+						Failures:    failures,
+						ProvedStmts: provedStmts,
 					})
 				}
 			}

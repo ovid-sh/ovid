@@ -237,12 +237,14 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 			return fail(w, "verify", err.Error(), "")
 		}
 		cOpts.ElideFuncs = plan.Funcs
+		cOpts.ElideStmts = plan.Stmts
 		elidedFuncs := plan.ElidedFuncs
 		if elidedFuncs == nil {
 			elidedFuncs = []string{}
 		}
 		elideReceipt = map[string]any{
 			"elided_funcs": elidedFuncs,
+			"elided_stmts": plan.ElidedStmts,
 			"proved":       plan.Proved,
 			"refuted":      plan.Refuted,
 			"unknown":      plan.Unknown,

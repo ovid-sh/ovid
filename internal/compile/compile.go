@@ -72,6 +72,9 @@ type CompileOpts struct {
 	// ElideFuncs names func IDs (fn.ID) whose runtime overflow and bounds
 	// checks have been formally proved redundant and may be omitted.
 	ElideFuncs map[string]bool
+	// ElideStmts names statement IDs (st:...) whose runtime overflow and
+	// bounds checks have been formally proved redundant and may be omitted.
+	ElideStmts map[string]bool
 }
 
 // CompileAll is CompileMap plus the system calls the program can make.
@@ -116,6 +119,7 @@ func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
 		sigs:       map[string]sig{},
 		pkgs:       map[string]*ir.Package{},
 		elideFuncs: opts.ElideFuncs,
+		elideStmts: opts.ElideStmts,
 		// The startup code maps the heap, exits with main's result, and
 		// writes "out of memory" when the heap is refused.
 		sys: map[int64]bool{1: true, 9: true, 60: true},
@@ -207,7 +211,8 @@ type cg struct {
 	pkg          *ir.Package
 	fn           *ir.Func
 	elideFuncs   map[string]bool // func IDs safe to elide overflow/bounds checks
-	elide        bool            // current func allows check elision
+	elideStmts   map[string]bool // stmt IDs safe to elide overflow/bounds checks
+	elide        bool            // current func/stmt allows check elision
 	elidedChecks int             // number of omitted check instructions
 	marks        []Mark
 	sys          map[int64]bool // the numbers of the system calls emitted
@@ -933,7 +938,11 @@ func (c *cg) emitStmts(stmts []*ir.Node) error {
 			continue
 		}
 		c.mark(s.ID)
-		if err := c.emitStmt(s); err != nil {
+		prevElide := c.elide
+		c.elide = c.elideFuncs[c.fn.ID] || (s.ID != "" && c.elideStmts[s.ID])
+		err := c.emitStmt(s)
+		c.elide = prevElide
+		if err != nil {
 			return err
 		}
 		// Code after a nested block (a loop's jump back) is the statement's.

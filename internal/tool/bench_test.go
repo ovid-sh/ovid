@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"ovid/internal/verify"
 )
 
 // The numbers the README quotes, from one command:
@@ -126,3 +128,86 @@ func BenchmarkBuildProg(b *testing.B)      { benchBuild(b, false) }
 func BenchmarkSelfBuildProg(b *testing.B)  { benchSelfBuild(b, false) }
 func BenchmarkBuildLarge(b *testing.B)     { benchBuild(b, true) }
 func BenchmarkSelfBuildLarge(b *testing.B) { benchSelfBuild(b, true) }
+
+func BenchmarkVerifyElideLoop(b *testing.B) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		b.Skipf("%s/%s cannot execute Ovid binaries", runtime.GOOS, runtime.GOARCH)
+	}
+	if _, err := verify.FindZ3(""); err != nil {
+		b.Skipf("z3 not found: %v", err)
+	}
+
+	const src = `package demo
+import ovid/io
+
+const Lut [16]i64 = {1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53}
+
+// @requires 0 <= n && n <= 40000000
+func Scan(n i64) i64 {
+  var buf bytes = "0123456789abcdef"
+  var i i64 = 0
+  var idx i64 = 0
+  var acc i64 = 0
+  // @invariant 0 <= i && i <= n && n <= 40000000
+  // @invariant 0 <= idx && idx < 16
+  // @invariant 0 <= acc && acc <= 1023
+  while i < n {
+    var c i64 = Lut[idx] + buf[idx]
+    acc = acc + c
+    if acc >= 1024 {
+      acc = acc - 1024
+    }
+    idx = idx + 1
+    if idx >= 16 {
+      idx = 0
+    }
+    i = i + 1
+  }
+  return acc
+}
+
+func main(io *ovid/io.Cap) i64 {
+  var r i64 = Scan(40000000)
+  if r < 0 {
+    return 1
+  }
+  return 0
+}
+`
+	dir := b.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "demo"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	for rel, content := range map[string]string{
+		"ovid.mod":     "module demo\nentry demo\n",
+		"demo/main.ov": src,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		verifyElide bool
+	}{
+		{name: "default", verifyElide: false},
+		{name: "verify_elide", verifyElide: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			out := filepath.Join(b.TempDir(), "loop.bin")
+			var buf strings.Builder
+			if code := BuildWith(dir, BuildOpts{Out: out, VerifyElide: tc.verifyElide}, &buf); code != ExitOK {
+				b.Fatalf("BuildWith(%v) failed: %s", tc.verifyElide, buf.String())
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := exec.Command(out).Run(); err != nil {
+					b.Fatalf("exec failed: %v", err)
+				}
+			}
+			b.StopTimer()
+			reportSize(b, out)
+		})
+	}
+}

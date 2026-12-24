@@ -298,8 +298,9 @@ ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-ca
   program can make (reachable from main, plus startup's mmap, exit, write),
   enough to run it under a filter that allows nothing else. With
   --verify-elide, runs Z3 on reachable functions and omits proved redundant
-  overflow/bounds checks in axiom-free precondition-safe functions, adding
-  verify_elide:{elided_funcs,elided_checks,proved,refuted,unknown,skipped,ms}.
+  overflow/bounds checks in axiom-free precondition-safe functions and
+  individual proved statements, adding
+  verify_elide:{elided_funcs,elided_stmts,elided_checks,proved,refuted,unknown,skipped,ms}.
 ovid run [--] [args...]      program stdio and exit code pass through;
                              if the build fails: errors as JSON, exit 125.
   A program run by run or test gets its arguments and stdio and an empty

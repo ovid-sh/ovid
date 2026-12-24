@@ -12,12 +12,13 @@ import (
 	"strconv"
 )
 
-const verifyCacheVersion = "v1"
+const verifyCacheVersion = "v2"
 
 type cachedResult struct {
-	Status   string         `json:"status"`
-	Checks   int            `json:"checks"`
-	Failures []CheckFailure `json:"failures,omitempty"`
+	Status      string         `json:"status"`
+	Checks      int            `json:"checks"`
+	Failures    []CheckFailure `json:"failures,omitempty"`
+	ProvedStmts []string       `json:"proved_stmts,omitempty"`
 }
 
 func resolveCacheDir(opts Options) (string, bool) {
