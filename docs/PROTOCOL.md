@@ -209,7 +209,7 @@ below. Codes:
 | `rolled_back` | one move of several failed; nothing was written | `moved_before_failure` |
 | `restore` | no longer produced: a move of several decls is planned in memory and written once | |
 | `bad_pattern` | grep's regexp does not compile | |
-| `verify` | formal verification failed before completion (e.g. Z3 binary missing or solver error), or an edit with `--verify` failed verification (nothing was written) | |
+| `verify` | formal verification failed before completion (e.g. Z3 binary missing or solver error), or an edit with `--verify` failed verification (nothing was written; `ovid verify` failures carry `hint` and refuted ones carry `counterexample`) | |
 | `spec` | malformed `@requires`, `@ensures`, `@invariant`, or `@assert` verification comment (nothing was written on `--verify` edits or `--verify-elide` builds) | |
 | `compile`, `run`, `dump` | the backend, the launch (the program could not be placed or started; see above), or the dump failed | |
 | `init`, `exists` | init could not write, or `ovid.mod` already exists | |

@@ -12,7 +12,7 @@ import (
 	"strconv"
 )
 
-const verifyCacheVersion = "v2"
+const verifyCacheVersion = "v3"
 
 type cachedResult struct {
 	Status      string         `json:"status"`

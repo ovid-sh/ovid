@@ -1,0 +1,18 @@
+{
+  "check": true,
+  "verify": ["ParseNonNeg", "ClampRange", "main"],
+  "tests": ["TestParseBasic"],
+  "runs": [
+    {"args": ["0"], "stdout": "0\n", "exit": 0},
+    {"args": ["42"], "stdout": "42\n", "exit": 0},
+    {"args": ["9223372036854775807"], "stdout": "9223372036854775807\n", "exit": 0},
+    {"args": ["9223372036854775808"], "stdout": "", "exit": 1},
+    {"args": ["99999999999999999999"], "stdout": "", "exit": 1},
+    {"args": [""], "stdout": "", "exit": 1},
+    {"args": ["12a"], "stdout": "", "exit": 1},
+    {"args": ["50", "10", "30"], "stdout": "30\n", "exit": 0},
+    {"args": ["5", "10", "30"], "stdout": "10\n", "exit": 0},
+    {"args": ["5", "30", "10"], "stdout": "", "exit": 1}
+  ],
+  "contains": [{"file": "vparse/main.ov", "re": "^// @ensures err != 0 \\|\\| result >= 0$"}]
+}

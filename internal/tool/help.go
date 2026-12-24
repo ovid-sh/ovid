@@ -350,8 +350,8 @@ ovid verify [--pkg P] [--func F] [--timeout MS|D] [--jobs N] [--no-cache] [--z3 
   bitwise/unsigned/bswap/umulhi ops, safe casts, sizeof/strlen, and
   @requires/@ensures/@invariant/@assert contracts with Z3. One
   {"fact":"verify",func,status,checks,failures,skip_reason,ms} record per
-  func (status: proved, refuted, unknown, skipped; refuted failures carry
-  a counterexample), ending in
+  func (status: proved, refuted, unknown, skipped; failures carry a hint and
+  refuted ones carry a counterexample), ending in
   {"fact":"summary","ok",proved,refuted,unknown,skipped,revision,ms}. Exit
   0 when refuted == 0 and unknown == 0, else 1.
 ovid outline [--pkg P] [--all] [--uses] [--ids] [--json] [--offset N] [--limit N]

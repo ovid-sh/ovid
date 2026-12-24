@@ -1,0 +1,23 @@
+package vparse
+
+import ovid/io
+
+func TestParseBasic(io *ovid/io.Cap) i64 {
+  var a i64, ea i64 = ParseNonNeg("0")
+  if ea != 0 || a != 0 {
+    return 1
+  }
+  var b i64, eb i64 = ParseNonNeg("42")
+  if eb != 0 || b != 42 {
+    return 2
+  }
+  var _, ec i64 = ParseNonNeg("")
+  if ec == 0 {
+    return 3
+  }
+  var _, ed i64 = ParseNonNeg("12a")
+  if ed == 0 {
+    return 4
+  }
+  return 0
+}

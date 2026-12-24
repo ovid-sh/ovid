@@ -32,6 +32,7 @@ type Task struct {
 type Goal struct {
 	Root     string            `json:"root"`     // the module, relative to the work dir
 	Check    bool              `json:"check"`    // ovid check reports no errors
+	Verify   []string          `json:"verify"`   // ovid verify passes and proves at least these funcs
 	Tests    []string          `json:"tests"`    // ovid test passes, and runs at least these
 	Inject   map[string]string `json:"inject"`   // test files the grader adds to a copy of the module
 	Runs     []Run             `json:"runs"`     // the built program, run with these inputs
@@ -209,6 +210,29 @@ func Grade(ovid, work string, g Goal) []string {
 	if g.Check {
 		if out, code := ovidRun(ovid, root, "check"); code != 0 {
 			badf("ovid check exits %d: %s", code, clip(out))
+		}
+	}
+	if len(g.Verify) > 0 {
+		out, code := ovidRun(ovid, root, "verify")
+		if code != 0 {
+			badf("ovid verify exits %d: %s", code, clip(out))
+		}
+		proved := map[string]bool{}
+		for _, ln := range strings.Split(out, "\n") {
+			var f struct {
+				Fact, Func, Status string
+			}
+			if json.Unmarshal([]byte(ln), &f) == nil && f.Fact == "verify" && f.Status == "proved" {
+				proved[f.Func] = true
+				if i := strings.LastIndex(f.Func, "."); i >= 0 {
+					proved[f.Func[i+1:]] = true
+				}
+			}
+		}
+		for _, name := range g.Verify {
+			if !proved[name] {
+				badf("func %s was not proved by ovid verify", name)
+			}
 		}
 	}
 	if len(g.Tests) > 0 || len(g.Inject) > 0 {

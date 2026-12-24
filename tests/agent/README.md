@@ -23,6 +23,7 @@ NN-name/
 |---|---|
 | `root` | the module, relative to the work directory (default: the work directory) |
 | `check` | `ovid check` reports no errors |
+| `verify` | `ovid verify` passes and these funcs were proved |
 | `tests` | `ovid test` passes and these tests ran and passed |
 | `inject` | test files the grader adds to a copy of the module before `ovid test`, so behaviour is checked independently of the agent's own tests |
 | `runs` | the built program run with `args`, `stdin`, and `files` in its working directory, compared on `stdout` and `exit` (`files` paths may name subdirectories); `stderr`, when set, is a regexp standard error must match |

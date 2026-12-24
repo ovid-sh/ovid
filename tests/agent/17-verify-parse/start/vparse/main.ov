@@ -1,0 +1,69 @@
+package vparse
+
+import ovid/io
+
+// ParseNonNeg parses an unsigned decimal integer into non-negative i64.
+// Returns (value, 0) on success or (0, 1) on invalid/overflowing input.
+//
+// @ensures err != 0 || result >= 0
+func ParseNonNeg(s bytes) (i64, i64) {
+  if len(s) == 0 {
+    return 0, 1
+  }
+  var v i64 = 0
+  var i i64 = 0
+  while i < len(s) {
+    var c i64 = s[i]
+    if c < 48 || c > 57 {
+      return 0, 1
+    }
+    var d i64 = c - 48
+    v = (v * 10) + d
+    i = i + 1
+  }
+  return v, 0
+}
+
+// ClampRange clamps x to [lo, hi].
+//
+// @requires lo <= hi
+// @ensures lo <= result && result <= hi
+func ClampRange(x i64, lo i64, hi i64) i64 {
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+func main(io *ovid/io.Cap) i64 {
+  var argc i64 = ovid/io.Argc(io)
+  if argc < 2 {
+    return 1
+  }
+  var v i64, err i64 = ParseNonNeg(ovid/io.Arg(io, 1))
+  if err != 0 {
+    return 1
+  }
+  if argc >= 4 {
+    var lo i64, el i64 = ParseNonNeg(ovid/io.Arg(io, 2))
+    if el != 0 {
+      return 1
+    }
+    var hi i64, eh i64 = ParseNonNeg(ovid/io.Arg(io, 3))
+    if eh != 0 {
+      return 1
+    }
+    if lo > hi {
+      return 1
+    }
+    v = ClampRange(v, lo, hi)
+  } else if argc != 2 {
+    return 1
+  }
+  ovid/io.PrintInt(io, v)
+  ovid/io.Print(io, "\n")
+  return 0
+}

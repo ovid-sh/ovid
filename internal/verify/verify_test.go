@@ -588,8 +588,8 @@ func main(io *ovid/io.Cap) i64 {
 			t.Fatalf("%s: want proved, got %+v", fn, r)
 		}
 	}
-	if r := res["fn:demo.UdivBuggy"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "div_zero" {
-		t.Fatalf("UdivBuggy: want refuted div_zero, got %+v", r)
+	if r := res["fn:demo.UdivBuggy"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "div_zero" || r.Failures[0].Hint == "" {
+		t.Fatalf("UdivBuggy: want refuted div_zero with hint, got %+v", r)
 	}
 }
 
@@ -686,14 +686,14 @@ func main(io *ovid/io.Cap) i64 {
 }
 `
 	res := verifyMap(t, map[string]string{"demo/main.ov": src})
-	if r := res["fn:demo.BytesNeg"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" {
-		t.Fatalf("BytesNeg: want refuted bounds, got %+v", r)
+	if r := res["fn:demo.BytesNeg"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" || r.Failures[0].Hint == "" {
+		t.Fatalf("BytesNeg: want refuted bounds with hint, got %+v", r)
 	}
-	if r := res["fn:demo.PtrSliceBug"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" {
-		t.Fatalf("PtrSliceBug: want refuted bounds, got %+v", r)
+	if r := res["fn:demo.PtrSliceBug"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "bounds" || r.Failures[0].Hint == "" {
+		t.Fatalf("PtrSliceBug: want refuted bounds with hint, got %+v", r)
 	}
-	if r := res["fn:demo.CastUncheckedDeref"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "null_deref" {
-		t.Fatalf("CastUncheckedDeref: want refuted null_deref, got %+v", r)
+	if r := res["fn:demo.CastUncheckedDeref"]; r.Status != "refuted" || len(r.Failures) == 0 || r.Failures[0].Kind != "null_deref" || r.Failures[0].Hint == "" {
+		t.Fatalf("CastUncheckedDeref: want refuted null_deref with hint, got %+v", r)
 	}
 	if r := res["fn:demo.CastPunningSkip"]; r.Status != "skipped" {
 		t.Fatalf("CastPunningSkip: want skipped, got %+v", r)

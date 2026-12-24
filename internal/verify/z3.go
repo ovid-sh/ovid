@@ -42,6 +42,7 @@ type CheckFailure struct {
 	Line           int               `json:"line,omitempty"`
 	Source         string            `json:"source,omitempty"`
 	Detail         string            `json:"detail"`
+	Hint           string            `json:"hint,omitempty"`
 	Status         string            `json:"status"` // "refuted" or "unknown"
 	Counterexample map[string]string `json:"counterexample,omitempty"`
 }
@@ -437,6 +438,7 @@ func (zw *z3Worker) runPlan(timeoutMS int, plan *funcPlan, needReset bool) ([]Ch
 				Line:           item.line,
 				Source:         item.source,
 				Detail:         item.detail,
+				Hint:           failureHint(item.kind, "refuted", item.detail),
 				Status:         "refuted",
 				Counterexample: ce,
 			})
@@ -448,6 +450,7 @@ func (zw *z3Worker) runPlan(timeoutMS int, plan *funcPlan, needReset bool) ([]Ch
 				Line:   item.line,
 				Source: item.source,
 				Detail: item.detail + " (z3: " + ans + ")",
+				Hint:   failureHint(item.kind, "unknown", item.detail),
 				Status: "unknown",
 			})
 		}
@@ -457,6 +460,40 @@ func (zw *z3Worker) runPlan(timeoutMS int, plan *funcPlan, needReset bool) ([]Ch
 		}
 	}
 	return failures, nil
+}
+
+func failureHint(kind, status, detail string) string {
+	if status == "unknown" {
+		return "Z3 timed out or returned unknown; simplify nonlinear expressions, strengthen loop // @invariant, or increase --timeout"
+	}
+	switch kind {
+	case "overflow":
+		return "guard operands against i64 bounds (if-check or // @requires), strengthen loop // @invariant, or use wadd/wsub/wmul for wrapping arithmetic"
+	case "div_zero":
+		return "guard the divisor against 0 (and MinInt64 / -1 for signed / and %), or add // @requires"
+	case "bounds":
+		if strings.Contains(detail, "negative length") {
+			return "ensure the length passed to bytes(p, n) is >= 0 via an if-check or // @requires"
+		}
+		if strings.Contains(detail, "slice") {
+			return "ensure 0 <= lo && lo <= hi && hi <= len(b) before slicing, or add // @requires or loop // @invariant"
+		}
+		return "ensure 0 <= index && index < len(...) before indexing, or add // @requires or loop // @invariant"
+	case "null_deref":
+		return "check pointer != 0 as *T before dereferencing, or add // @requires p != 0 as *T"
+	case "requires":
+		return "satisfy the callee's @requires before the call (add a guard, propagate // @requires, or strengthen loop // @invariant)"
+	case "ensures":
+		return "strengthen the implementation or loop // @invariant so every return path satisfies // @ensures"
+	case "invariant_init":
+		return "ensure // @invariant holds immediately before entering the while loop"
+	case "invariant_step":
+		return "strengthen or adjust // @invariant so it is preserved across every loop iteration"
+	case "assert":
+		return "add guards, // @requires, or loop // @invariant sufficient to prove this // @assert"
+	default:
+		return ""
+	}
 }
 
 func readNonEmptyLine(r *bufio.Reader) (string, error) {

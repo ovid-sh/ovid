@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ovid/internal/verify"
 )
 
 // TestTasks checks the exercise itself, without a model: each task's goal
@@ -28,6 +30,14 @@ func TestTasks(t *testing.T) {
 		t.Run(task.Name, func(t *testing.T) {
 			if task.Solution == "" {
 				t.Fatal("no solution.sh")
+			}
+			if len(task.Goal.Verify) > 0 {
+				if _, err := verify.FindZ3(""); err != nil {
+					if os.Getenv("CI") != "" {
+						t.Fatalf("z3 required in CI: %v", err)
+					}
+					t.Skipf("z3 not found; install z3 or set OVID_Z3 (%v)", err)
+				}
 			}
 			work := t.TempDir()
 			if err := task.Setup(work); err != nil {
