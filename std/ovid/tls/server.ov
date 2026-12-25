@@ -1,0 +1,580 @@
+package ovid/tls
+
+import ovid/io
+import ovid/mem
+import ovid/crypto
+
+// ServerConfig holds TLS 1.3 server credentials and optional ALPN protocol.
+type ServerConfig struct {
+  certChain *ovid/crypto.Cert
+  privKey *ovid/crypto.PrivateKey
+  alpn bytes
+  preferChaCha bool
+}
+
+type parsedCH struct {
+  sid bytes
+  cipher i64
+  x25519Pub bytes
+  sigMask i64
+  alpnMatch bool
+}
+
+// NewServerConfig constructs an empty TLS 1.3 ServerConfig.
+func NewServerConfig(io *ovid/io.Cap) *ServerConfig {
+  return ovid/io.Alloc(io, sizeof(ServerConfig)) as *ServerConfig
+}
+
+// SetServerALPN configures an optional single ALPN protocol (e.g. "http/1.1") on sc.
+func SetServerALPN(io *ovid/io.Cap, sc *ServerConfig, alpn bytes) i64 {
+  if sc == 0 as *ServerConfig || len(alpn) > 255 {
+    return ERR_TLS_PARAM
+  }
+  sc.alpn = copyBytes(io, alpn)
+  return 0
+}
+
+// SetServerPreferChaCha selects ChaCha20-Poly1305 ahead of AES-128-GCM when offered by the client.
+func SetServerPreferChaCha(sc *ServerConfig, prefer bool) i64 {
+  if sc == 0 as *ServerConfig {
+    return ERR_TLS_PARAM
+  }
+  sc.preferChaCha = prefer
+  return 0
+}
+
+// SetServerCertPEM loads the server certificate chain and Ed25519/P-256 private key from PEM bytes.
+func SetServerCertPEM(io *ovid/io.Cap, sc *ServerConfig, certPEM bytes, keyPEM bytes) i64 {
+  if sc == 0 as *ServerConfig {
+    return ERR_TLS_PARAM
+  }
+  var chain *ovid/crypto.Cert, ce i64 = ovid/crypto.LoadCertChainPEM(io, certPEM)
+  if ce != 0 {
+    return ERR_TLS_CERT
+  }
+  var pk *ovid/crypto.PrivateKey, ke i64 = ovid/crypto.LoadPrivateKeyPEM(io, keyPEM)
+  if ke != 0 || ovid/crypto.PrivateKeyType(pk) == ovid/crypto.KEY_UNKNOWN {
+    return ERR_TLS_CERT
+  }
+  sc.certChain = chain
+  sc.privKey = pk
+  return 0
+}
+
+// SetServerCertFiles loads the server certificate chain and Ed25519/P-256 private key from PEM files.
+func SetServerCertFiles(io *ovid/io.Cap, sc *ServerConfig, certPath bytes, keyPath bytes) i64 {
+  var cp bytes, cpe i64 = ovid/io.ReadFile(io, certPath)
+  if cpe != 0 {
+    return ERR_TLS_IO
+  }
+  var kp bytes, kpe i64 = ovid/io.ReadFile(io, keyPath)
+  if kpe != 0 {
+    return ERR_TLS_IO
+  }
+  return SetServerCertPEM(io, sc, cp, kp)
+}
+
+func sendServerPlainRecord(io *ovid/io.Cap, raw *ovid/io.Conn, rtype i64, payload bytes, deadline i64) i64 {
+  var rec bytes = ovid/io.AllocBytes(io, 5 + len(payload))
+  store8(ptr(rec), rtype & 255)
+  store8(ptr(rec) + 1, 0x03)
+  store8(ptr(rec) + 2, 0x03)
+  store8(ptr(rec) + 3, (len(payload) >> 8) & 255)
+  store8(ptr(rec) + 4, len(payload) & 255)
+  ovid/mem.CopyN(ptr(rec) + 5, ptr(payload), len(payload))
+  var rem i64 = deadline - ovid/io.MonotonicMs(io)
+  if rem <= 0 {
+    return ERR_TLS_TIMEOUT
+  }
+  var _, we i64 = ovid/io.ConnWrite(io, raw, rec, rem)
+  if we != 0 {
+    return mapIOErr(we)
+  }
+  return 0
+}
+
+func sendFatalAlert(io *ovid/io.Cap, raw *ovid/io.Conn, desc i64) i64 {
+  var alert bytes = ovid/io.AllocBytes(io, 7)
+  store8(ptr(alert), 0x15)
+  store8(ptr(alert) + 1, 0x03)
+  store8(ptr(alert) + 2, 0x03)
+  store8(ptr(alert) + 4, 2)
+  store8(ptr(alert) + 5, 2)
+  store8(ptr(alert) + 6, desc & 255)
+  var wn i64, we i64 = ovid/io.ConnWrite(io, raw, alert, 200)
+  return 0
+}
+
+func parseClientHello(io *ovid/io.Cap, hs bytes, sc *ServerConfig) (*parsedCH, i64) {
+  if len(hs) < 44 || hs[0] != 1 {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var blen i64 = u24(hs, 1)
+  if (4 + blen) != len(hs) {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var b bytes = hs[4:len(hs)]
+  if u16(b, 0) != 0x0303 {
+    return 0 as *parsedCH, ERR_TLS_VERSION
+  }
+  var sidLen i64 = b[34]
+  var pos i64 = 35 + sidLen
+  if sidLen > 32 || (pos + 2) > len(b) {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var sid bytes = copyBytes(io, b[35:pos])
+
+  var csLen i64 = u16(b, pos)
+  pos = pos + 2
+  if csLen < 2 || (csLen & 1) != 0 || (pos + csLen + 1) > len(b) {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var firstCipher i64 = 0
+  var hasAES bool = false
+  var hasChaCha bool = false
+  var ci i64 = 0
+  while ci < csLen {
+    var cs i64 = u16(b, pos + ci)
+    if cs == CIPHER_AES_128_GCM_SHA256 {
+      hasAES = true
+      if firstCipher == 0 {
+        firstCipher = cs
+      }
+    } else if cs == CIPHER_CHACHA20_POLY1305_SHA256 {
+      hasChaCha = true
+      if firstCipher == 0 {
+        firstCipher = cs
+      }
+    }
+    ci = ci + 2
+  }
+  pos = pos + csLen
+
+  var compLen i64 = b[pos]
+  pos = pos + 1 + compLen
+  if compLen < 1 || (pos + 2) > len(b) {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var extLen i64 = u16(b, pos)
+  pos = pos + 2
+  if (pos + extLen) != len(b) {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+
+  var hasTLS13 bool = false
+  var x25519Pub bytes = hs[0:0]
+  var sigMask i64 = 0
+  var alpnMatch bool = false
+
+  var ep i64 = pos
+  while ep < len(b) {
+    if (ep + 4) > len(b) {
+      return 0 as *parsedCH, ERR_TLS_PROTOCOL
+    }
+    var etype i64 = u16(b, ep)
+    var elen i64 = u16(b, ep + 2)
+    ep = ep + 4
+    if (ep + elen) > len(b) {
+      return 0 as *parsedCH, ERR_TLS_PROTOCOL
+    }
+    var ev bytes = b[ep : ep + elen]
+    if etype == 0x002b {
+      if len(ev) < 3 || (ev[0] + 1) != len(ev) || (ev[0] & 1) != 0 {
+        return 0 as *parsedCH, ERR_TLS_PROTOCOL
+      }
+      var vi i64 = 1
+      while vi < len(ev) {
+        if u16(ev, vi) == 0x0304 {
+          hasTLS13 = true
+        }
+        vi = vi + 2
+      }
+    } else if etype == 0x0033 {
+      if len(ev) < 2 || (2 + u16(ev, 0)) != len(ev) {
+        return 0 as *parsedCH, ERR_TLS_PROTOCOL
+      }
+      var kp i64 = 2
+      while (kp + 4) <= len(ev) {
+        var grp i64 = u16(ev, kp)
+        var kl i64 = u16(ev, kp + 2)
+        kp = kp + 4
+        if (kp + kl) > len(ev) {
+          return 0 as *parsedCH, ERR_TLS_PROTOCOL
+        }
+        if grp == 0x001d && kl == 32 && len(x25519Pub) == 0 {
+          x25519Pub = copyBytes(io, ev[kp : kp + 32])
+        }
+        kp = kp + kl
+      }
+    } else if etype == 0x000d {
+      if len(ev) < 4 || (2 + u16(ev, 0)) != len(ev) || (u16(ev, 0) & 1) != 0 {
+        return 0 as *parsedCH, ERR_TLS_PROTOCOL
+      }
+      var si i64 = 2
+      while si < len(ev) {
+        var sa i64 = u16(ev, si)
+        if sa == 0x0403 {
+          sigMask = sigMask | 1
+        } else if sa == 0x0807 {
+          sigMask = sigMask | 4
+        }
+        si = si + 2
+      }
+    } else if etype == 0x0010 && len(sc.alpn) > 0 {
+      if len(ev) >= 4 && (2 + u16(ev, 0)) == len(ev) {
+        var ap i64 = 2
+        while ap < len(ev) {
+          var plen i64 = ev[ap]
+          ap = ap + 1
+          if (ap + plen) > len(ev) {
+            return 0 as *parsedCH, ERR_TLS_PROTOCOL
+          }
+          if ovid/mem.Eq(ev[ap : ap + plen], sc.alpn) {
+            alpnMatch = true
+          }
+          ap = ap + plen
+        }
+      }
+    }
+    ep = ep + elen
+  }
+
+  if !hasTLS13 {
+    return 0 as *parsedCH, ERR_TLS_VERSION
+  }
+  if firstCipher == 0 || len(x25519Pub) != 32 {
+    return 0 as *parsedCH, ERR_TLS_PROTOCOL
+  }
+  var chosenCipher i64 = firstCipher
+  if sc.preferChaCha && hasChaCha {
+    chosenCipher = CIPHER_CHACHA20_POLY1305_SHA256
+  } else if hasAES && firstCipher != CIPHER_CHACHA20_POLY1305_SHA256 {
+    chosenCipher = CIPHER_AES_128_GCM_SHA256
+  }
+
+  var p *parsedCH = ovid/io.Alloc(io, sizeof(parsedCH)) as *parsedCH
+  p.sid = sid
+  p.cipher = chosenCipher
+  p.x25519Pub = x25519Pub
+  p.sigMask = sigMask
+  p.alpnMatch = alpnMatch
+  return p, 0
+}
+
+func buildServerHelloMsg(io *ovid/io.Cap, ch *parsedCH, srvPub bytes) (bytes, i64) {
+  var rnd bytes = ovid/io.AllocBytes(io, 32)
+  if ovid/io.RandomBytes(io, rnd) != 0 {
+    return rnd[0:0], ERR_TLS_CRYPTO
+  }
+  var body *ovid/mem.Buf = ovid/mem.New(io, 160)
+  wU16(io, body, 0x0303)
+  ovid/mem.WBytes(io, body, rnd)
+  ovid/mem.WByte(io, body, len(ch.sid))
+  ovid/mem.WBytes(io, body, ch.sid)
+  wU16(io, body, ch.cipher)
+  ovid/mem.WByte(io, body, 0)
+  // Extensions: supported_versions (6 bytes) + key_share (40 bytes) = 46 bytes.
+  wU16(io, body, 46)
+  wU16(io, body, 0x002b)
+  wU16(io, body, 2)
+  wU16(io, body, 0x0304)
+  wU16(io, body, 0x0033)
+  wU16(io, body, 36)
+  wU16(io, body, 0x001d)
+  wU16(io, body, 32)
+  ovid/mem.WBytes(io, body, srvPub)
+
+  var bb bytes = ovid/mem.Bytes(body)
+  var msg bytes = ovid/io.AllocBytes(io, 4 + len(bb))
+  store8(ptr(msg), 2)
+  store8(ptr(msg) + 1, (len(bb) >> 16) & 255)
+  store8(ptr(msg) + 2, (len(bb) >> 8) & 255)
+  store8(ptr(msg) + 3, len(bb) & 255)
+  ovid/mem.CopyN(ptr(msg) + 4, ptr(bb), len(bb))
+  return msg, 0
+}
+
+func wrapHandshakeMsg(io *ovid/io.Cap, htype i64, body bytes) bytes {
+  var msg bytes = ovid/io.AllocBytes(io, 4 + len(body))
+  store8(ptr(msg), htype & 255)
+  store8(ptr(msg) + 1, (len(body) >> 16) & 255)
+  store8(ptr(msg) + 2, (len(body) >> 8) & 255)
+  store8(ptr(msg) + 3, len(body) & 255)
+  ovid/mem.CopyN(ptr(msg) + 4, ptr(body), len(body))
+  return msg
+}
+
+func buildServerCertMsg(io *ovid/io.Cap, chain *ovid/crypto.Cert) bytes {
+  var list *ovid/mem.Buf = ovid/mem.New(io, 4096)
+  var c *ovid/crypto.Cert = chain
+  while c != 0 as *ovid/crypto.Cert {
+    var der bytes = ovid/crypto.CertDER(c)
+    wU24(io, list, len(der))
+    ovid/mem.WBytes(io, list, der)
+    wU16(io, list, 0)
+    c = ovid/crypto.CertNext(c)
+  }
+  var lb bytes = ovid/mem.Bytes(list)
+  var body *ovid/mem.Buf = ovid/mem.New(io, 4 + len(lb))
+  ovid/mem.WByte(io, body, 0)
+  wU24(io, body, len(lb))
+  ovid/mem.WBytes(io, body, lb)
+  return wrapHandshakeMsg(io, 11, ovid/mem.Bytes(body))
+}
+
+func sendEncryptedHandshakeFlight(io *ovid/io.Cap, rawConn *ovid/io.Conn, sHsKeys *recKeys, flight bytes, deadline i64) i64 {
+  var off i64 = 0
+  var n i64 = len(flight)
+  while off < n {
+    var chunk i64 = n - off
+    if chunk > 16384 {
+      chunk = 16384
+    }
+    var rec bytes, se i64 = sealRecord(io, sHsKeys, 0x16, flight[off : off + chunk])
+    if se != 0 {
+      return se
+    }
+    var rem i64 = deadline - ovid/io.MonotonicMs(io)
+    if rem <= 0 {
+      return ERR_TLS_TIMEOUT
+    }
+    var _, we i64 = ovid/io.ConnWrite(io, rawConn, rec, rem)
+    if we != 0 {
+      return mapIOErr(we)
+    }
+    off = off + chunk
+  }
+  return 0
+}
+
+// Accept completes an RFC 8446 TLS 1.3 server handshake on rawConn under sc.
+func Accept(io *ovid/io.Cap, rawConn *ovid/io.Conn, sc *ServerConfig, timeoutMs i64) (*Conn, i64) {
+  if sc == 0 as *ServerConfig || sc.certChain == 0 as *ovid/crypto.Cert || sc.privKey == 0 as *ovid/crypto.PrivateKey || timeoutMs <= 0 {
+    return 0 as *Conn, ERR_TLS_PARAM
+  }
+  var keyType i64 = ovid/crypto.PrivateKeyType(sc.privKey)
+  var sigScheme i64 = 0
+  var needSigBit i64 = 0
+  if keyType == ovid/crypto.KEY_ED25519 {
+    sigScheme = 0x0807
+    needSigBit = 4
+  } else if keyType == ovid/crypto.KEY_P256 {
+    sigScheme = 0x0403
+    needSigBit = 1
+  } else {
+    return 0 as *Conn, ERR_TLS_PARAM
+  }
+  var deadline i64 = ovid/io.MonotonicMs(io) + timeoutMs
+
+  // Read ClientHello (handling multiple records if needed).
+  var chBuf *ovid/mem.Buf = ovid/mem.New(io, 512)
+  var chMsg bytes = ovid/io.AllocBytes(io, 0)
+  while len(chMsg) == 0 {
+    var rec bytes, rce i64 = readRecordRaw(io, rawConn, deadline)
+    if rce != 0 {
+      return 0 as *Conn, rce
+    }
+    if rec[0] != 0x16 {
+      sendFatalAlert(io, rawConn, 10)
+      return 0 as *Conn, ERR_TLS_PROTOCOL
+    }
+    ovid/mem.WBytes(io, chBuf, rec[5:len(rec)])
+    var cur bytes = ovid/mem.Bytes(chBuf)
+    if len(cur) >= 4 {
+      var mlen i64 = u24(cur, 1)
+      if mlen > 65536 {
+        sendFatalAlert(io, rawConn, 50)
+        return 0 as *Conn, ERR_TLS_PROTOCOL
+      }
+      if len(cur) >= (4 + mlen) {
+        if len(cur) != (4 + mlen) {
+          sendFatalAlert(io, rawConn, 10)
+          return 0 as *Conn, ERR_TLS_PROTOCOL
+        }
+        chMsg = cur
+      }
+    }
+  }
+
+  var ch *parsedCH, che i64 = parseClientHello(io, chMsg, sc)
+  if che != 0 {
+    if che == ERR_TLS_VERSION {
+      sendFatalAlert(io, rawConn, 70)
+    } else {
+      sendFatalAlert(io, rawConn, 40)
+    }
+    return 0 as *Conn, che
+  }
+  if (ch.sigMask & needSigBit) == 0 {
+    sendFatalAlert(io, rawConn, 40)
+    return 0 as *Conn, ERR_TLS_PROTOCOL
+  }
+
+  var srvPriv bytes = ovid/io.AllocBytes(io, 32)
+  if ovid/io.RandomBytes(io, srvPriv) != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+  var srvPub bytes, ke i64 = ovid/crypto.X25519Base(io, srvPriv)
+  if ke != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+  var sharedSecret bytes, sse i64 = ovid/crypto.X25519(io, srvPriv, ch.x25519Pub)
+  if sse != 0 {
+    sendFatalAlert(io, rawConn, 47)
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+
+  var shMsg bytes, she i64 = buildServerHelloMsg(io, ch, srvPub)
+  if she != 0 {
+    return 0 as *Conn, she
+  }
+  var shSe i64 = sendServerPlainRecord(io, rawConn, 0x16, shMsg, deadline)
+  if shSe != 0 {
+    return 0 as *Conn, shSe
+  }
+  if len(ch.sid) > 0 {
+    var ccs bytes = ovid/io.AllocBytes(io, 1)
+    store8(ptr(ccs), 1)
+    var ccsSe i64 = sendServerPlainRecord(io, rawConn, 0x14, ccs, deadline)
+    if ccsSe != 0 {
+      return 0 as *Conn, ccsSe
+    }
+  }
+
+  var transcript *ovid/mem.Buf = ovid/mem.New(io, 8192)
+  ovid/mem.WBytes(io, transcript, chMsg)
+  ovid/mem.WBytes(io, transcript, shMsg)
+
+  var emptySlice bytes = ovid/io.AllocBytes(io, 0)
+  var emptyHash bytes = ovid/crypto.SHA256(io, emptySlice)
+  var zeroKey bytes = ovid/io.AllocBytes(io, 32)
+  var earlySecret bytes = ovid/crypto.HKDFExtract(io, zeroKey, zeroKey)
+  var derived0 bytes, d0e i64 = hkdfExpandLabel(io, earlySecret, newHKDFIn(io, "derived", emptyHash, 32))
+  if d0e != 0 {
+    return 0 as *Conn, d0e
+  }
+  var hsSecret bytes = ovid/crypto.HKDFExtract(io, derived0, sharedSecret)
+  var hsHash bytes = ovid/crypto.SHA256(io, ovid/mem.Bytes(transcript))
+  var cHsTraffic bytes, chte i64 = hkdfExpandLabel(io, hsSecret, newHKDFIn(io, "c hs traffic", hsHash, 32))
+  var sHsTraffic bytes, shte i64 = hkdfExpandLabel(io, hsSecret, newHKDFIn(io, "s hs traffic", hsHash, 32))
+  if chte != 0 || shte != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+  var cHsKeys *recKeys, cke i64 = deriveTrafficKeys(io, ch.cipher, cHsTraffic)
+  var sHsKeys *recKeys, ske i64 = deriveTrafficKeys(io, ch.cipher, sHsTraffic)
+  if cke != 0 || ske != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+
+  var flight *ovid/mem.Buf = ovid/mem.New(io, 4096)
+
+  // 1. EncryptedExtensions (8)
+  var eeBody *ovid/mem.Buf = ovid/mem.New(io, 64)
+  if ch.alpnMatch {
+    var alpnTotal i64 = 7 + len(sc.alpn)
+    wU16(io, eeBody, alpnTotal)
+    wU16(io, eeBody, 0x0010)
+    wU16(io, eeBody, 3 + len(sc.alpn))
+    wU16(io, eeBody, 1 + len(sc.alpn))
+    ovid/mem.WByte(io, eeBody, len(sc.alpn))
+    ovid/mem.WBytes(io, eeBody, sc.alpn)
+  } else {
+    wU16(io, eeBody, 0)
+  }
+  var eeMsg bytes = wrapHandshakeMsg(io, 8, ovid/mem.Bytes(eeBody))
+  ovid/mem.WBytes(io, transcript, eeMsg)
+  ovid/mem.WBytes(io, flight, eeMsg)
+
+  // 2. Certificate (11)
+  var certMsg bytes = buildServerCertMsg(io, sc.certChain)
+  ovid/mem.WBytes(io, transcript, certMsg)
+  ovid/mem.WBytes(io, flight, certMsg)
+
+  // 3. CertificateVerify (15)
+  var cvHash bytes = ovid/crypto.SHA256(io, ovid/mem.Bytes(transcript))
+  var label bytes = "TLS 1.3, server CertificateVerify"
+  var signedContent bytes = ovid/io.AllocBytes(io, ((64 + len(label)) + 1) + 32)
+  var si i64 = 0
+  while si < 64 {
+    store8(ptr(signedContent) + si, 32)
+    si = si + 1
+  }
+  ovid/mem.CopyN(ptr(signedContent) + 64, ptr(label), len(label))
+  store8(ptr(signedContent) + 64 + len(label), 0)
+  ovid/mem.CopyN(ptr(signedContent) + 64 + len(label) + 1, ptr(cvHash), 32)
+  var sig bytes, sge i64 = ovid/crypto.SignWithKey(io, sc.privKey, signedContent)
+  if sge != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+  var cvBody *ovid/mem.Buf = ovid/mem.New(io, 4 + len(sig))
+  wU16(io, cvBody, sigScheme)
+  wU16(io, cvBody, len(sig))
+  ovid/mem.WBytes(io, cvBody, sig)
+  var cvMsg bytes = wrapHandshakeMsg(io, 15, ovid/mem.Bytes(cvBody))
+  ovid/mem.WBytes(io, transcript, cvMsg)
+  ovid/mem.WBytes(io, flight, cvMsg)
+
+  // 4. Server Finished (20)
+  var sFinKey bytes, sfke i64 = hkdfExpandLabel(io, sHsTraffic, newHKDFIn(io, "finished", emptySlice, 32))
+  if sfke != 0 {
+    return 0 as *Conn, sfke
+  }
+  var sfVerify bytes = ovid/crypto.HMACSHA256(io, sFinKey, ovid/crypto.SHA256(io, ovid/mem.Bytes(transcript)))
+  var sfMsg bytes = wrapHandshakeMsg(io, 20, sfVerify)
+  ovid/mem.WBytes(io, transcript, sfMsg)
+  ovid/mem.WBytes(io, flight, sfMsg)
+
+  var fse i64 = sendEncryptedHandshakeFlight(io, rawConn, sHsKeys, ovid/mem.Bytes(flight), deadline)
+  if fse != 0 {
+    return 0 as *Conn, fse
+  }
+
+  // Derive application traffic secrets from transcript through ServerFinished.
+  var derived1 bytes, d1e i64 = hkdfExpandLabel(io, hsSecret, newHKDFIn(io, "derived", emptyHash, 32))
+  if d1e != 0 {
+    return 0 as *Conn, d1e
+  }
+  var masterSecret bytes = ovid/crypto.HKDFExtract(io, derived1, zeroKey)
+  var sfTranscriptHash bytes = ovid/crypto.SHA256(io, ovid/mem.Bytes(transcript))
+  var cApTraffic bytes, cate i64 = hkdfExpandLabel(io, masterSecret, newHKDFIn(io, "c ap traffic", sfTranscriptHash, 32))
+  var sApTraffic bytes, sate i64 = hkdfExpandLabel(io, masterSecret, newHKDFIn(io, "s ap traffic", sfTranscriptHash, 32))
+  if cate != 0 || sate != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+  var cApKeys *recKeys, cake i64 = deriveTrafficKeys(io, ch.cipher, cApTraffic)
+  var sApKeys *recKeys, sake i64 = deriveTrafficKeys(io, ch.cipher, sApTraffic)
+  if cake != 0 || sake != 0 {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+
+  // Read Client Finished encrypted under c_hs_traffic (ignoring outer CCS).
+  var st *hsState = ovid/io.Alloc(io, sizeof(hsState)) as *hsState
+  st.raw = rawConn
+  st.deadline = deadline
+  st.sKeys = cHsKeys
+  st.hsBuf = ovid/mem.New(io, 128)
+  var cfMsg bytes, cfe i64 = nextHandshakeMsg(io, st)
+  if cfe != 0 {
+    return 0 as *Conn, cfe
+  }
+  if cfMsg[0] != 20 || st.hsOff != st.hsBuf.len {
+    return 0 as *Conn, ERR_TLS_PROTOCOL
+  }
+  var cFinKey bytes, cfke i64 = hkdfExpandLabel(io, cHsTraffic, newHKDFIn(io, "finished", emptySlice, 32))
+  if cfke != 0 {
+    return 0 as *Conn, cfke
+  }
+  var wantCF bytes = ovid/crypto.HMACSHA256(io, cFinKey, sfTranscriptHash)
+  var cfBody bytes = cfMsg[4:len(cfMsg)]
+  if len(cfBody) != 32 || !ovid/crypto.ConstEq(cfBody, wantCF) {
+    return 0 as *Conn, ERR_TLS_CRYPTO
+  }
+
+  var tc *Conn = ovid/io.Alloc(io, sizeof(Conn)) as *Conn
+  tc.raw = rawConn
+  tc.readKeys = cApKeys
+  tc.writeKeys = sApKeys
+  tc.plainBuf = emptySlice
+  tc.plainOff = 0
+  return tc, 0
+}

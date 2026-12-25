@@ -16,6 +16,11 @@ type P256Sig struct {
   s bytes
 }
 
+// P256Priv holds a validated NIST P-256 private scalar d in [1, n-1].
+type P256Priv struct {
+  d bytes
+}
+
 type p256Pt struct {
   x i64
   y i64
@@ -443,4 +448,125 @@ func P256VerifyDER(io *ovid/io.Cap, pub *P256Pub, msg bytes, derSig bytes) bool 
   }
   var dig bytes = SHA256(io, msg)
   return P256VerifyDigest(io, pub, dig, sig)
+}
+
+// ParseP256Priv validates a 32-byte big-endian NIST P-256 private scalar in [1, n-1].
+func ParseP256Priv(io *ovid/io.Cap, raw32 bytes) (*P256Priv, i64) {
+  if len(raw32) != 32 {
+    return 0 as *P256Priv, -1
+  }
+  var nLimbs i64 = bnFromHex(io, p256OrderHex(), 4)
+  var d i64 = bnFromBE(io, raw32, 4)
+  if bnIsZero(d, 4) || bnCmp(d, nLimbs, 4) >= 0 {
+    return 0 as *P256Priv, -1
+  }
+  var cp bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(cp, raw32)
+  var priv *P256Priv = ovid/io.Alloc(io, sizeof(P256Priv)) as *P256Priv
+  priv.d = cp
+  return priv, 0
+}
+
+func encodeDERInt(io *ovid/io.Cap, b *ovid/mem.Buf, raw bytes) i64 {
+  var i i64 = 0
+  while i < (len(raw) - 1) && raw[i] == 0 {
+    i = i + 1
+  }
+  var needPad bool = (raw[i] & 128) != 0
+  var vlen i64 = len(raw) - i
+  if needPad {
+    vlen = vlen + 1
+  }
+  ovid/mem.WByte(io, b, 2)
+  ovid/mem.WByte(io, b, vlen)
+  if needPad {
+    ovid/mem.WByte(io, b, 0)
+  }
+  ovid/mem.WBytes(io, b, raw[i:len(raw)])
+  return 0
+}
+
+// P256SignDER signs SHA-256(msg) under priv using CSPRNG nonce k, returning an ASN.1 DER signature.
+func P256SignDER(io *ovid/io.Cap, priv *P256Priv, msg bytes) (bytes, i64) {
+  if priv == 0 as *P256Priv {
+    return msg[0:0], -1
+  }
+  var nLimbs i64 = bnFromHex(io, p256OrderHex(), 4)
+  var nCtx *MontCtx, nme i64 = montNew(io, nLimbs, 4)
+  var pLimbs i64 = bnFromHex(io, p256PrimeHex(), 4)
+  var pCtx *MontCtx, pme i64 = montNew(io, pLimbs, 4)
+  if nme != 0 || pme != 0 {
+    return msg[0:0], -1
+  }
+  var dig bytes = SHA256(io, msg)
+  var z i64 = bnFromBE(io, dig, 4)
+  if bnCmp(z, nCtx.n, 4) >= 0 {
+    bnSubRaw(z, z, nCtx.n, 4)
+  }
+  var d i64 = bnFromBE(io, priv.d, 4)
+  var dm i64 = bnLimbsAlloc(io, 4)
+  var zm i64 = bnLimbsAlloc(io, 4)
+  montTo(nCtx, dm, d)
+  montTo(nCtx, zm, z)
+
+  var gPt *p256Pt = p256PtNew(io, false)
+  montTo(pCtx, gPt.x, bnFromHex(io, p256GxHex(), 4))
+  montTo(pCtx, gPt.y, bnFromHex(io, p256GyHex(), 4))
+  bnCopy(gPt.z, pCtx.r1, 4)
+
+  var nMinus2 bytes = p256HexBytes(io, p256OrderMinus2Hex())
+  var pMinus2 bytes = p256HexBytes(io, p256PrimeMinus2Hex())
+  var kBytes bytes = ovid/io.AllocBytes(io, 32)
+  var attempts i64 = 0
+  while attempts < 64 {
+    attempts = attempts + 1
+    if ovid/io.RandomBytes(io, kBytes) != 0 {
+      return msg[0:0], -1
+    }
+    var k i64 = bnFromBE(io, kBytes, 4)
+    if !bnIsZero(k, 4) && bnCmp(k, nCtx.n, 4) < 0 {
+      var pt *p256Pt = p256ScalarMul(io, pCtx, gPt, kBytes)
+      if !pt.inf && !bnIsZero(pt.z, 4) {
+        var zInv i64 = bnLimbsAlloc(io, 4)
+        var zInv2 i64 = bnLimbsAlloc(io, 4)
+        var xAffM i64 = bnLimbsAlloc(io, 4)
+        var r i64 = bnLimbsAlloc(io, 4)
+        montExp(io, pCtx, zInv, pt.z, pMinus2)
+        montMul(pCtx, zInv2, zInv, zInv)
+        montMul(pCtx, xAffM, pt.x, zInv2)
+        montFrom(pCtx, r, xAffM)
+        if bnCmp(r, nCtx.n, 4) >= 0 {
+          bnSubRaw(r, r, nCtx.n, 4)
+        }
+        if !bnIsZero(r, 4) {
+          var km i64 = bnLimbsAlloc(io, 4)
+          var kInv i64 = bnLimbsAlloc(io, 4)
+          var rm i64 = bnLimbsAlloc(io, 4)
+          var rd i64 = bnLimbsAlloc(io, 4)
+          var sum i64 = bnLimbsAlloc(io, 4)
+          var sm i64 = bnLimbsAlloc(io, 4)
+          var s i64 = bnLimbsAlloc(io, 4)
+          montTo(nCtx, km, k)
+          montExp(io, nCtx, kInv, km, nMinus2)
+          montTo(nCtx, rm, r)
+          montMul(nCtx, rd, rm, dm)
+          bnAddMod(sum, zm, rd, nCtx.n, 4)
+          montMul(nCtx, sm, kInv, sum)
+          montFrom(nCtx, s, sm)
+          if !bnIsZero(s, 4) {
+            var body *ovid/mem.Buf = ovid/mem.New(io, 76)
+            encodeDERInt(io, body, bnToBE(io, r, 32))
+            encodeDERInt(io, body, bnToBE(io, s, 32))
+            var bb bytes = ovid/mem.Bytes(body)
+            var out bytes = ovid/io.AllocBytes(io, 2 + len(bb))
+            store8(ptr(out), 0x30)
+            store8(ptr(out) + 1, len(bb))
+            ovid/mem.CopyN(ptr(out) + 2, ptr(bb), len(bb))
+            return out, 0
+          }
+        }
+      }
+    }
+  }
+  return msg[0:0], -1
 }

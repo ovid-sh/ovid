@@ -54,6 +54,13 @@ type TrustStore struct {
   count i64
 }
 
+// PrivateKey holds a validated Ed25519 or NIST P-256 signing key loaded from PEM/DER.
+type PrivateKey struct {
+  keyType i64
+  edPriv *Ed25519Priv
+  p256Priv *P256Priv
+}
+
 type asnTLV struct {
   tag i64
   raw bytes
@@ -978,4 +985,244 @@ func VerifyChain(io *ovid/io.Cap, store *TrustStore, leaf *Cert, nowSec i64, hos
     depth = depth + 1
   }
   return -1
+}
+
+// CertDER returns the raw DER bytes of c.
+// @requires c != 0 as *Cert
+func CertDER(c *Cert) bytes {
+  return c.raw
+}
+
+// CertNext returns the next certificate linked in c's chain list.
+// @requires c != 0 as *Cert
+func CertNext(c *Cert) *Cert {
+  return c.next
+}
+
+// PrivateKeyType returns KEY_P256, KEY_ED25519, or KEY_UNKNOWN.
+func PrivateKeyType(k *PrivateKey) i64 {
+  if k == 0 as *PrivateKey {
+    return KEY_UNKNOWN
+  }
+  return k.keyType
+}
+
+// SignWithKey signs msg using k (Ed25519 pure or ECDSA P-256 SHA-256 DER).
+func SignWithKey(io *ovid/io.Cap, k *PrivateKey, msg bytes) (bytes, i64) {
+  if k == 0 as *PrivateKey {
+    return msg[0:0], -1
+  }
+  if k.keyType == KEY_ED25519 {
+    return Ed25519Sign(io, k.edPriv, msg), 0
+  }
+  if k.keyType == KEY_P256 {
+    return P256SignDER(io, k.p256Priv, msg)
+  }
+  return msg[0:0], -1
+}
+
+// LoadCertChainPEM parses all CERTIFICATE PEM blocks in order (leaf first).
+func LoadCertChainPEM(io *ovid/io.Cap, pem bytes) (*Cert, i64) {
+  var head *Cert = 0 as *Cert
+  var tail *Cert = 0 as *Cert
+  var beginTag bytes = "-----BEGIN CERTIFICATE-----"
+  var endTag bytes = "-----END CERTIFICATE-----"
+  var pos i64 = 0
+  var n i64 = len(pem)
+  var inBlock bool = false
+  var body *ovid/mem.Buf = 0 as *ovid/mem.Buf
+  var count i64 = 0
+
+  while pos < n {
+    var le i64 = pos
+    while le < n && pem[le] != 10 {
+      le = le + 1
+    }
+    var ln bytes = trimCR(pem[pos:le])
+    if le < n {
+      pos = le + 1
+    } else {
+      pos = n
+    }
+    if !inBlock {
+      if ovid/mem.Eq(ln, beginTag) {
+        inBlock = true
+        body = ovid/mem.New(io, 2048)
+      }
+    } else if ovid/mem.Eq(ln, endTag) {
+      inBlock = false
+      var der bytes, be i64 = decodeBase64(io, ovid/mem.Bytes(body))
+      if be != 0 {
+        return 0 as *Cert, -1
+      }
+      var cert *Cert, ce i64 = ParseCertDER(io, der)
+      if ce != 0 {
+        return 0 as *Cert, -1
+      }
+      if head == 0 as *Cert {
+        head = cert
+        tail = cert
+      } else {
+        tail.next = cert
+        tail = cert
+      }
+      count = count + 1
+    } else {
+      ovid/mem.WBytes(io, body, ln)
+    }
+  }
+  if inBlock || count == 0 {
+    return 0 as *Cert, -1
+  }
+  return head, 0
+}
+
+// LoadCertChainFile reads a PEM certificate chain file at path (leaf first).
+func LoadCertChainFile(io *ovid/io.Cap, path bytes) (*Cert, i64) {
+  var data bytes, re i64 = ovid/io.ReadFile(io, path)
+  if re != 0 {
+    return 0 as *Cert, re
+  }
+  return LoadCertChainPEM(io, data)
+}
+
+func parseSEC1P256(io *ovid/io.Cap, der bytes) (*PrivateKey, i64) {
+  var seq *asnTLV, se i64 = asnExpect(io, der, 0, 0x30)
+  if se != 0 || seq.end != len(der) {
+    return 0 as *PrivateKey, -1
+  }
+  var ver *asnTLV, ve i64 = asnExpect(io, seq.val, 0, 0x02)
+  if ve != 0 || len(ver.val) != 1 || ver.val[0] != 1 {
+    return 0 as *PrivateKey, -1
+  }
+  var privOct *asnTLV, poe i64 = asnExpect(io, seq.val, ver.end, 0x04)
+  if poe != 0 || len(privOct.val) == 0 || len(privOct.val) > 32 {
+    return 0 as *PrivateKey, -1
+  }
+  // If optional [0] namedCurve parameter is present, verify it is prime256v1.
+  var pos i64 = privOct.end
+  while pos < len(seq.val) {
+    var opt *asnTLV, oe i64 = asnRead(io, seq.val, pos)
+    if oe != 0 {
+      return 0 as *PrivateKey, -1
+    }
+    if opt.tag == 0xA0 {
+      var oid *asnTLV, oie i64 = asnExpect(io, opt.val, 0, 0x06)
+      if oie != 0 || oid.end != len(opt.val) || !ovid/mem.Eq(oid.val, asnOIDBytes(io, "2a8648ce3d030107")) {
+        return 0 as *PrivateKey, -1
+      }
+    }
+    pos = opt.end
+  }
+  var d32 bytes = ovid/io.AllocBytes(io, 32)
+  var pad i64 = 32 - len(privOct.val)
+  ovid/mem.CopyN(ptr(d32) + pad, ptr(privOct.val), len(privOct.val))
+  var p256Priv *P256Priv, pe i64 = ParseP256Priv(io, d32)
+  if pe != 0 {
+    return 0 as *PrivateKey, -1
+  }
+  var pk *PrivateKey = ovid/io.Alloc(io, sizeof(PrivateKey)) as *PrivateKey
+  pk.keyType = KEY_P256
+  pk.p256Priv = p256Priv
+  return pk, 0
+}
+
+func parsePKCS8Key(io *ovid/io.Cap, der bytes) (*PrivateKey, i64) {
+  var seq *asnTLV, se i64 = asnExpect(io, der, 0, 0x30)
+  if se != 0 || seq.end != len(der) {
+    return 0 as *PrivateKey, -1
+  }
+  var ver *asnTLV, ve i64 = asnExpect(io, seq.val, 0, 0x02)
+  if ve != 0 || len(ver.val) != 1 || ver.val[0] != 0 {
+    return 0 as *PrivateKey, -1
+  }
+  var alg *asnTLV, ae i64 = asnExpect(io, seq.val, ver.end, 0x30)
+  if ae != 0 {
+    return 0 as *PrivateKey, -1
+  }
+  var oid *asnTLV, oe i64 = asnExpect(io, alg.val, 0, 0x06)
+  if oe != 0 {
+    return 0 as *PrivateKey, -1
+  }
+  var keyOct *asnTLV, ke i64 = asnExpect(io, seq.val, alg.end, 0x04)
+  if ke != 0 {
+    return 0 as *PrivateKey, -1
+  }
+  if oid.end == len(alg.val) && ovid/mem.Eq(oid.val, asnOIDBytes(io, "2b6570")) {
+    var inner *asnTLV, ie i64 = asnExpect(io, keyOct.val, 0, 0x04)
+    if ie != 0 || inner.end != len(keyOct.val) || len(inner.val) != 32 {
+      return 0 as *PrivateKey, -1
+    }
+    var ep *Ed25519Priv, ee i64 = NewEd25519Priv(io, inner.val)
+    if ee != 0 {
+      return 0 as *PrivateKey, -1
+    }
+    var pk *PrivateKey = ovid/io.Alloc(io, sizeof(PrivateKey)) as *PrivateKey
+    pk.keyType = KEY_ED25519
+    pk.edPriv = ep
+    return pk, 0
+  }
+  if ovid/mem.Eq(oid.val, asnOIDBytes(io, "2a8648ce3d0201")) {
+    var curve *asnTLV, ce i64 = asnExpect(io, alg.val, oid.end, 0x06)
+    if ce != 0 || !ovid/mem.Eq(curve.val, asnOIDBytes(io, "2a8648ce3d030107")) {
+      return 0 as *PrivateKey, -1
+    }
+    return parseSEC1P256(io, keyOct.val)
+  }
+  return 0 as *PrivateKey, -1
+}
+
+// LoadPrivateKeyPEM loads a PKCS#8 ("PRIVATE KEY") or SEC 1 ("EC PRIVATE KEY") Ed25519/P-256 key.
+func LoadPrivateKeyPEM(io *ovid/io.Cap, pem bytes) (*PrivateKey, i64) {
+  var beginP8 bytes = "-----BEGIN PRIVATE KEY-----"
+  var endP8 bytes = "-----END PRIVATE KEY-----"
+  var beginEC bytes = "-----BEGIN EC PRIVATE KEY-----"
+  var endEC bytes = "-----END EC PRIVATE KEY-----"
+  var pos i64 = 0
+  var n i64 = len(pem)
+  var mode i64 = 0
+  var body *ovid/mem.Buf = 0 as *ovid/mem.Buf
+
+  while pos < n {
+    var le i64 = pos
+    while le < n && pem[le] != 10 {
+      le = le + 1
+    }
+    var ln bytes = trimCR(pem[pos:le])
+    if le < n {
+      pos = le + 1
+    } else {
+      pos = n
+    }
+    if mode == 0 {
+      if ovid/mem.Eq(ln, beginP8) {
+        mode = 1
+        body = ovid/mem.New(io, 512)
+      } else if ovid/mem.Eq(ln, beginEC) {
+        mode = 2
+        body = ovid/mem.New(io, 512)
+      }
+    } else if (mode == 1 && ovid/mem.Eq(ln, endP8)) || (mode == 2 && ovid/mem.Eq(ln, endEC)) {
+      var der bytes, be i64 = decodeBase64(io, ovid/mem.Bytes(body))
+      if be != 0 {
+        return 0 as *PrivateKey, -1
+      }
+      if mode == 1 {
+        return parsePKCS8Key(io, der)
+      }
+      return parseSEC1P256(io, der)
+    } else {
+      ovid/mem.WBytes(io, body, ln)
+    }
+  }
+  return 0 as *PrivateKey, -1
+}
+
+// LoadPrivateKeyFile reads a PEM private key file at path.
+func LoadPrivateKeyFile(io *ovid/io.Cap, path bytes) (*PrivateKey, i64) {
+  var data bytes, re i64 = ovid/io.ReadFile(io, path)
+  if re != 0 {
+    return 0 as *PrivateKey, re
+  }
+  return LoadPrivateKeyPEM(io, data)
 }
