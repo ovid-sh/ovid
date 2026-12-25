@@ -12,6 +12,7 @@ const CMD_BUILD i64 = 1
 const CMD_TEST i64 = 2
 const CMD_REFS i64 = 3
 const CMD_RENAME i64 = 4
+const CMD_FETCH i64 = 5
 
 // Args holds the parsed command line: the module dir, --std, and -o.
 type Args struct {
@@ -25,6 +26,9 @@ type Args struct {
   run i64
   list bool
   dryRun bool
+  pin bool
+  verify bool
+  offline bool
 }
 
 func ArgEq(io *ovid/io.Cap, i i64, lit bytes) bool {
@@ -47,7 +51,7 @@ func Usage(io *ovid/io.Cap, msg bytes) i64 {
   var b *ovid/mem.Buf = ovid/mem.New(io, 1024)
   ovid/mem.WBytes(io, b, "{\"ok\":false,\"error\":\"usage\",\"message\":")
   ovid/parse.WStr(io, b, msg)
-  ovid/mem.WBytes(io, b, ",\"usage\":\"ovid check [dir] [--std dir] | ovid build [dir] [-o out] [--std dir] | ovid dump [dir] [--std dir] | ovid test [dir] [--run substr] [--list] [--std dir] | ovid refs <id|name> [dir] [--name N] [--std dir] | ovid rename <id|name> <new> [dir] [--name N] [--dry-run] [--std dir]; dir defaults to . and may also be given as -C dir; out defaults to <dir>/bin/<module name>; --std names the directory holding the shipped packages (ovid/io, ovid/mem)\"}\n")
+  ovid/mem.WBytes(io, b, ",\"usage\":\"ovid check [dir] [--std dir] | ovid build [dir] [-o out] [--std dir] | ovid dump [dir] [--std dir] | ovid test [dir] [--run substr] [--list] [--std dir] | ovid refs <id|name> [dir] [--name N] [--std dir] | ovid rename <id|name> <new> [dir] [--name N] [--dry-run] [--std dir] | ovid fetch [dir] [--pin] [--verify] [--offline]; dir defaults to . and may also be given as -C dir; out defaults to <dir>/bin/<module name>; --std names the directory holding the shipped packages (ovid/io, ovid/mem)\"}\n")
   ovid/io.Print(io, bytes(b.data, b.len))
   return 64
 }
@@ -126,6 +130,15 @@ func ParseArgs(io *ovid/io.Cap, mode i64) *Args {
       i = i + 1
     } else if mode == CMD_RENAME && ArgEq(io, i, "--dry-run") {
       a.dryRun = true
+      i = i + 1
+    } else if mode == CMD_FETCH && ArgEq(io, i, "--pin") {
+      a.pin = true
+      i = i + 1
+    } else if mode == CMD_FETCH && ArgEq(io, i, "--verify") {
+      a.verify = true
+      i = i + 1
+    } else if mode == CMD_FETCH && ArgEq(io, i, "--offline") {
+      a.offline = true
       i = i + 1
     } else if load8(ovid/io.ArgC(io, i)) == 45 {
       a.bad = Usage(io, bytes(ovid/io.ArgC(io, i), ovid/io.CLen(ovid/io.ArgC(io, i))))
@@ -280,10 +293,13 @@ func main(io *ovid/io.Cap) i64 {
   if ArgEq(io, 1, "rename") {
     return CmdRename(io)
   }
+  if ArgEq(io, 1, "fetch") {
+    return CmdFetch(io)
+  }
   var cmd i64 = ovid/io.ArgC(io, 1)
   var b *ovid/mem.Buf = ovid/mem.New(io, 256)
   ovid/mem.WBytes(io, b, "unknown command ")
   ovid/mem.WBytes(io, b, bytes(cmd, ovid/io.CLen(cmd)))
-  ovid/mem.WBytes(io, b, "; commands: check build dump test refs rename")
+  ovid/mem.WBytes(io, b, "; commands: check build dump test refs rename fetch")
   return Usage(io, bytes(b.data, b.len))
 }

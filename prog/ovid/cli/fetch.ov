@@ -1,0 +1,393 @@
+package ovid/cli
+
+import ovid/io
+import ovid/mem
+import ovid/parse
+import ovid/crypto
+import ovid/http
+
+type FetchSpec struct {
+  pkg bytes
+  url bytes
+  sha bytes
+  newSha bytes
+  wantPin bool
+  next *FetchSpec
+}
+
+type FetchLine struct {
+  nf i64
+  f0 bytes
+  f1 bytes
+  f2 bytes
+  f3 bytes
+}
+
+func fetchJoin(io *ovid/io.Cap, a bytes, b bytes) bytes {
+  var p i64 = Join(io, a, b)
+  return bytes(p, ovid/io.CLen(p))
+}
+
+func fetchSplit(io *ovid/io.Cap, ln bytes) *FetchLine {
+  var fl *FetchLine = ovid/io.Alloc(io, sizeof(FetchLine)) as *FetchLine
+  var p i64 = ptr(ln)
+  var i i64 = 0
+  var n i64 = len(ln)
+  while i < n {
+    while i < n && ovid/parse.IsSpace(load8(p + i)) {
+      i = i + 1
+    }
+    if i < n {
+      var s i64 = i
+      while i < n && !ovid/parse.IsSpace(load8(p + i)) {
+        i = i + 1
+      }
+      var tok bytes = bytes(p + s, i - s)
+      if fl.nf == 0 {
+        fl.f0 = tok
+      } else if fl.nf == 1 {
+        fl.f1 = tok
+      } else if fl.nf == 2 {
+        fl.f2 = tok
+      } else if fl.nf == 3 {
+        fl.f3 = tok
+      }
+      fl.nf = fl.nf + 1
+    }
+  }
+  return fl
+}
+
+func fetchEmitErr(io *ovid/io.Cap, cur *FetchSpec, code bytes, msg bytes) i64 {
+  var b *ovid/mem.Buf = ovid/mem.New(io, 512)
+  ovid/mem.WBytes(io, b, "{\"fact\":\"error\",\"code\":")
+  ovid/parse.WStr(io, b, code)
+  ovid/mem.WBytes(io, b, ",\"pkg\":")
+  ovid/parse.WStr(io, b, cur.pkg)
+  ovid/mem.WBytes(io, b, ",\"url\":")
+  ovid/parse.WStr(io, b, cur.url)
+  ovid/mem.WBytes(io, b, ",\"message\":")
+  ovid/parse.WStr(io, b, msg)
+  ovid/mem.WBytes(io, b, "}\n")
+  ovid/io.Print(io, bytes(b.data, b.len))
+  return 0
+}
+
+func findFetchPkg(head *FetchSpec, pkg bytes) *FetchSpec {
+  while head != 0 as *FetchSpec {
+    if ovid/mem.Eq(head.pkg, pkg) {
+      return head
+    }
+    head = head.next
+  }
+  return 0 as *FetchSpec
+}
+
+func makeCachePath(io *ovid/io.Cap, cacheDir bytes, sha bytes) bytes {
+  var b *ovid/mem.Buf = ovid/mem.New(io, (len(cacheDir) + len(sha)) + 8)
+  ovid/mem.WBytes(io, b, cacheDir)
+  ovid/mem.WByte(io, b, 47)
+  ovid/mem.WBytes(io, b, sha)
+  ovid/mem.WBytes(io, b, ".ov")
+  return bytes(b.data, b.len)
+}
+
+func parseModFetches(io *ovid/io.Cap, modSrc bytes) (*FetchSpec, i64) {
+  var head *FetchSpec = 0 as *FetchSpec
+  var tail *FetchSpec = 0 as *FetchSpec
+  var p i64 = ptr(modSrc)
+  var i i64 = 0
+  var n i64 = len(modSrc)
+  while i < n {
+    var ls i64 = i
+    while i < n && load8(p + i) != 10 {
+      i = i + 1
+    }
+    var fl *FetchLine = fetchSplit(io, bytes(p + ls, i - ls))
+    if i < n {
+      i = i + 1
+    }
+    if fl.nf > 0 && ovid/mem.Eq(fl.f0, "fetch") {
+      if (fl.nf != 3 && fl.nf != 4) || !ovid/parse.ValidPkgPath(fl.f1) {
+        return 0 as *FetchSpec, Fail(io, "load", "ovid.mod: bad fetch")
+      }
+      var u i64 = ptr(fl.f2)
+      var isHTTP bool = (len(fl.f2) >= 7 && ovid/mem.Eq(bytes(u, 7), "http://")) || (len(fl.f2) >= 8 && ovid/mem.Eq(bytes(u, 8), "https://"))
+      if !isHTTP {
+        return 0 as *FetchSpec, Fail(io, "load", "ovid.mod: bad url")
+      }
+      var sha bytes = bytes(0, 0)
+      if fl.nf == 4 {
+        var h i64 = ptr(fl.f3)
+        if len(fl.f3) != 71 || !ovid/mem.Eq(bytes(h, 7), "sha256:") || !ovid/parse.ValidHex64(bytes(h + 7, 64)) {
+          return 0 as *FetchSpec, Fail(io, "load", "ovid.mod: bad sha256")
+        }
+        sha = bytes(h + 7, 64)
+      }
+      var pkg bytes = fl.f1
+      var shipped bool = ovid/mem.Eq(pkg, "ovid/io") || ovid/mem.Eq(pkg, "ovid/mem") || ovid/mem.Eq(pkg, "ovid/http") || ovid/mem.Eq(pkg, "ovid/crypto") || ovid/mem.Eq(pkg, "ovid/tls")
+      if findFetchPkg(head, pkg) != 0 as *FetchSpec || shipped {
+        return 0 as *FetchSpec, Fail(io, "load", "ovid.mod: bad fetch target")
+      }
+      var sp *FetchSpec = ovid/io.Alloc(io, sizeof(FetchSpec)) as *FetchSpec
+      sp.pkg = pkg
+      sp.url = fl.f2
+      sp.sha = sha
+      if head == 0 as *FetchSpec {
+        head = sp
+        tail = sp
+      } else {
+        tail.next = sp
+        tail = sp
+      }
+    }
+  }
+  return head, 0
+}
+
+func pinModFetches(io *ovid/io.Cap, modSrc bytes, head *FetchSpec) (bytes, i64) {
+  var out *ovid/mem.Buf = ovid/mem.New(io, len(modSrc) + 512)
+  var p i64 = ptr(modSrc)
+  var pinned i64 = 0
+  var i i64 = 0
+  var n i64 = len(modSrc)
+  while i < n {
+    var ls i64 = i
+    while i < n && load8(p + i) != 10 {
+      i = i + 1
+    }
+    var hasNL bool = i < n && load8(p + i) == 10
+    var le i64 = i
+    if hasNL {
+      i = i + 1
+    }
+    var hasCR bool = le > ls && load8((p + le) - 1) == 13
+    if hasCR {
+      le = le - 1
+    }
+    var line bytes = bytes(p + ls, le - ls)
+    var fl *FetchLine = fetchSplit(io, line)
+    var sp *FetchSpec = 0 as *FetchSpec
+    if fl.nf == 3 && ovid/mem.Eq(fl.f0, "fetch") {
+      sp = findFetchPkg(head, fl.f1)
+    }
+    if sp != 0 as *FetchSpec && sp.wantPin && len(sp.newSha) == 64 {
+      var trimEnd i64 = len(line)
+      while trimEnd > 0 && (load8((ptr(line) + trimEnd) - 1) == 32 || load8((ptr(line) + trimEnd) - 1) == 9) {
+        trimEnd = trimEnd - 1
+      }
+      ovid/mem.WBytes(io, out, bytes(ptr(line), trimEnd))
+      ovid/mem.WBytes(io, out, " sha256:")
+      ovid/mem.WBytes(io, out, sp.newSha)
+      pinned = pinned + 1
+    } else {
+      ovid/mem.WBytes(io, out, line)
+    }
+    if hasCR {
+      ovid/mem.WByte(io, out, 13)
+    }
+    if hasNL {
+      ovid/mem.WByte(io, out, 10)
+    }
+  }
+  return bytes(out.data, out.len), pinned
+}
+
+func runFetchLocked(io *ovid/io.Cap, a *Args, root bytes, modSrc bytes) i64 {
+  var head *FetchSpec, pe i64 = parseModFetches(io, modSrc)
+  if pe != 0 {
+    return pe
+  }
+  var dotOvid bytes = fetchJoin(io, root, ".ovid")
+  var cacheDir bytes = fetchJoin(io, dotOvid, "cache")
+  var total i64 = 0
+  var fetched i64 = 0
+  var cached i64 = 0
+  var pinned i64 = 0
+  var errs i64 = 0
+  var wantPinCount i64 = 0
+
+  var cur *FetchSpec = head
+  while cur != 0 as *FetchSpec {
+    total = total + 1
+    var skipEntry bool = false
+    if a.verify && len(cur.sha) == 0 {
+      fetchEmitErr(io, cur, "unpinned", "fetch entry has no sha256 pin; run `ovid fetch --pin`")
+      errs = errs + 1
+      skipEntry = true
+    }
+    var fromCache bool = false
+    var gotSha bytes = bytes(0, 0)
+    var body bytes = bytes(0, 0)
+    if !skipEntry && len(cur.sha) == 64 {
+      var cd bytes, ce i64 = ovid/io.ReadFile(io, makeCachePath(io, cacheDir, cur.sha))
+      if ce == 0 && ovid/mem.Eq(ovid/crypto.SHA256Hex(io, cd), cur.sha) {
+        fromCache = true
+        gotSha = cur.sha
+        body = cd
+      }
+    }
+    if !skipEntry && !fromCache {
+      if a.offline {
+        fetchEmitErr(io, cur, "fetch", "not found in offline cache")
+        errs = errs + 1
+        skipEntry = true
+      } else {
+        var hc *ovid/http.Client = ovid/http.NewClient(io)
+        var rep *ovid/http.Reply = ovid/http.Get(io, hc, cur.url)
+        if ovid/http.ReplyErr(rep) != 0 || ovid/http.ReplyStatus(rep) != 200 {
+          fetchEmitErr(io, cur, "fetch", "http fetch failed")
+          errs = errs + 1
+          skipEntry = true
+        } else {
+          body = ovid/http.ReplyBody(rep)
+          gotSha = ovid/crypto.SHA256Hex(io, body)
+          if len(cur.sha) == 64 && !ovid/mem.Eq(gotSha, cur.sha) {
+            fetchEmitErr(io, cur, "fetch", "checksum mismatch")
+            errs = errs + 1
+            skipEntry = true
+          } else {
+            ovid/io.Mkdir(io, dotOvid)
+            ovid/io.Mkdir(io, cacheDir)
+            ovid/io.WriteFileAtomic(io, makeCachePath(io, cacheDir, gotSha), body, 420)
+          }
+        }
+      }
+    }
+    if !skipEntry {
+      if fromCache {
+        cached = cached + 1
+      } else {
+        fetched = fetched + 1
+      }
+      var isPinned bool = len(cur.sha) > 0
+      if a.pin && !isPinned {
+        cur.newSha = gotSha
+        cur.wantPin = true
+        wantPinCount = wantPinCount + 1
+        isPinned = true
+      }
+      if isPinned {
+        pinned = pinned + 1
+      }
+      var fb *ovid/mem.Buf = ovid/mem.New(io, 512)
+      ovid/mem.WBytes(io, fb, "{\"fact\":\"fetch\",\"pkg\":")
+      ovid/parse.WStr(io, fb, cur.pkg)
+      ovid/mem.WBytes(io, fb, ",\"url\":")
+      ovid/parse.WStr(io, fb, cur.url)
+      ovid/mem.WBytes(io, fb, ",\"sha256\":")
+      ovid/parse.WStr(io, fb, gotSha)
+      ovid/mem.WBytes(io, fb, ",\"pinned\":")
+      if isPinned {
+        ovid/mem.WBytes(io, fb, "true")
+      } else {
+        ovid/mem.WBytes(io, fb, "false")
+      }
+      ovid/mem.WBytes(io, fb, ",\"cached\":")
+      if fromCache {
+        ovid/mem.WBytes(io, fb, "true")
+      } else {
+        ovid/mem.WBytes(io, fb, "false")
+      }
+      ovid/mem.WBytes(io, fb, ",\"bytes\":")
+      ovid/parse.WInt(io, fb, len(body))
+      ovid/mem.WBytes(io, fb, "}\n")
+      ovid/io.Print(io, bytes(fb.data, fb.len))
+    }
+    cur = cur.next
+  }
+
+  var pinnedWritten i64 = 0
+  if errs == 0 && a.pin && wantPinCount > 0 {
+    var newMod bytes, pw i64 = pinModFetches(io, modSrc, head)
+    pinnedWritten = pw
+    var modPath bytes = fetchJoin(io, root, "ovid.mod")
+    if ovid/io.WriteFileAtomic(io, modPath, newMod, 420) != 0 {
+      return Fail(io, "write", modPath)
+    }
+  }
+
+  var sb *ovid/mem.Buf = ovid/mem.New(io, 256)
+  ovid/mem.WBytes(io, sb, "{\"fact\":\"summary\",\"ok\":")
+  if errs > 0 {
+    ovid/mem.WBytes(io, sb, "false,\"errors\":")
+    ovid/parse.WInt(io, sb, errs)
+  } else {
+    ovid/mem.WBytes(io, sb, "true")
+  }
+  ovid/mem.WBytes(io, sb, ",\"total\":")
+  ovid/parse.WInt(io, sb, total)
+  ovid/mem.WBytes(io, sb, ",\"fetched\":")
+  ovid/parse.WInt(io, sb, fetched)
+  ovid/mem.WBytes(io, sb, ",\"cached\":")
+  ovid/parse.WInt(io, sb, cached)
+  ovid/mem.WBytes(io, sb, ",\"pinned\":")
+  ovid/parse.WInt(io, sb, pinned)
+  if errs == 0 {
+    ovid/mem.WBytes(io, sb, ",\"pinned_written\":")
+    ovid/parse.WInt(io, sb, pinnedWritten)
+  }
+  ovid/mem.WBytes(io, sb, "}\n")
+  ovid/io.Print(io, bytes(sb.data, sb.len))
+  if errs > 0 {
+    return 1
+  }
+  return 0
+}
+
+// CmdFetch implements `ovid fetch [dir] [--pin] [--verify] [--offline]`.
+func CmdFetch(io *ovid/io.Cap) i64 {
+  var a *Args = ParseArgs(io, CMD_FETCH)
+  if a.bad != 0 {
+    return a.bad
+  }
+  if a.pin && a.verify {
+    return Usage(io, "--pin and --verify cannot be combined")
+  }
+  var cur bytes = bytes(a.dir, ovid/io.CLen(a.dir))
+  while len(cur) > 1 && load8((ptr(cur) + len(cur)) - 1) == 47 {
+    cur = bytes(ptr(cur), len(cur) - 1)
+  }
+  var modSrc bytes = bytes(0, 0)
+  var me i64 = 1
+  while me != 0 {
+    modSrc, me = ovid/io.ReadFile(io, fetchJoin(io, cur, "ovid.mod"))
+    if me != 0 {
+      var slash i64 = len(cur) - 1
+      while slash >= 0 && load8(ptr(cur) + slash) != 47 {
+        slash = slash - 1
+      }
+      if slash < 0 || len(cur) <= 1 {
+        return Fail(io, "load", "no ovid.mod")
+      }
+      if slash == 0 {
+        cur = "/"
+      } else {
+        cur = bytes(ptr(cur), slash)
+      }
+    }
+  }
+  if !a.pin {
+    return runFetchLocked(io, a, cur, modSrc)
+  }
+  var modPath bytes = fetchJoin(io, cur, "ovid.mod")
+  var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
+  if le != 0 {
+    return runFetchLocked(io, a, cur, modSrc)
+  }
+  var fe i64 = ovid/io.Flock(io, lf, ovid/io.FLOCK_EX)
+  if fe != 0 {
+    ovid/io.Close(lf)
+    return Fail(io, "lock", "flock")
+  }
+  var latestMod bytes, rerr i64 = ovid/io.ReadFile(io, modPath)
+  var rc i64 = 1
+  if rerr != 0 {
+    Fail(io, "load", modPath)
+  } else {
+    rc = runFetchLocked(io, a, cur, latestMod)
+  }
+  ovid/io.Flock(io, lf, ovid/io.FLOCK_UN)
+  ovid/io.Close(lf)
+  return rc
+}

@@ -211,18 +211,14 @@ func main(io *ovid/io.Cap) i64 {
 }
 
 func TestLibs(t *testing.T) {
-	sha := withProg(t, demo(`package demo
+	sha := demo(`package demo
 import ovid/io
-import ovid/sha
+import ovid/crypto
 func main(io *ovid/io.Cap) i64 {
-  var raw i64 = ovid/io.Alloc(io, 32)
-  var hex i64 = ovid/io.Alloc(io, 80)
-  ovid/sha.Sum(io, "abc", raw)
-  ovid/sha.Hex(hex, raw)
-  ovid/io.Print(io, bytes(hex, 64))
+  ovid/io.Print(io, ovid/crypto.SHA256Hex(io, "abc"))
   return 0
 }
-`), "ovid/sha")
+`)
 	if out, code := buildRun(t, sha); code != 0 || out != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 		t.Fatalf("sha: code %d out %q", code, out)
 	}
@@ -2060,7 +2056,7 @@ func TestSelfHost(t *testing.T) {
 	// target: its checker records the same uses.
 	for _, q := range []string{"fn:ovid/parse.FindDecl", "fn:ovid/mem.Eq", "ty:ovid/parse.Decl", "ty:ovid/io.Cap",
 		"fld:ovid/parse.Decl.next", "fld:ovid/parse.Node.op", "pa:ovid/check.Err.code", "cn:ovid/parse.OP_CALL",
-		"cn:ovid/asm.LOADADDR", "st:ovid/sha.Sum:1", "Block", "ovid/cg.Max", "Revision", "ovid/parse.CountDecls",
+		"cn:ovid/asm.LOADADDR", "st:ovid/parse.ValidPkgPath:1", "Mod", "ovid/cg.Max", "Revision", "ovid/parse.CountDecls",
 		"mem.Eq", "Decl.next", "parse.Node.op", "Err.code"} {
 		// Both print module-relative paths: this toolchain under
 		// OVID_PATHS=module, the self-hosted one when run in the module on ".".

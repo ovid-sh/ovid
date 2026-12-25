@@ -62,7 +62,7 @@ successful `show` prints a header and the source with no JSON line, and
 | `ovid build [-o out] [--verify-elide]` / `ovid run [-- args]` | compile, leaving out `_test.ov` files (`--verify-elide` uses Z3 to elide proved redundant overflow and bounds checks); run passes stdio and the exit code through and reports a death by signal on stderr, on Linux with the statement and call stack |
 | `ovid run --json [--timeout 5s] [--max-output N]` | run with the output captured: one last line with `exit` or `signal`, `stdout`, `stderr`, and `truncated` |
 | `ovid test [--run substr] [--list]` | each `TestX(io *ovid/io.Cap) i64` in its own process; 0 passes; a failure names the `return` that produced it, a crash its signal (on Linux, the statement and call stack) |
-| `ovid verify [--pkg P] [--func F] [--std]` | deductive formal verification (VCGen + Z3) of signed `i64` overflow, div-by-zero, bounds, and `// @requires`/`@ensures`/`@invariant`/`@assert` specs |
+| `ovid verify [--pkg P] [--func F] [--std]` | deductive formal verification (VCGen + Z3) of signed `i64` overflow, div-by-zero, bounds, and `// @requires`/`@ensures`/`@invariant`/`@assert` specs (`TestStdParsersVerified` guards 50 std DNS, HTTP, X.509, and TLS parsers at `proved`) |
 | `ovid fetch [--pin] [--verify] [--offline]` | resolve `fetch` packages in `ovid.mod` into `.ovid/cache/<sha256>.ov`, optionally pinning hashes (`--pin`), requiring pins (`--verify`), or running offline (`--offline`) |
 | `ovid outline [--pkg P] [--ids]` | packages, or a package's decls one line each: line and signature (a struct by its field count), with id and hash after `--ids` |
 | `ovid show <id\|name>... [--ids] [--exprs]` | source of a node (a decl with its doc comment) under a header with its id and hash; `--ids` tags each statement line with its id; a statement's expressions are listed with ids and hashes |
@@ -125,12 +125,12 @@ packages are a DAG.
 
 ## Self-hosting
 
-`prog/` is the compiler again, written in Ovid (about 11,000 lines across eight
-packages, including SHA-256, an x86-64 assembler, an ELF writer, and the `bytes` lowering). It reads `ovid.mod` and `.ov` files itself and offers
-`check`, `build`, `dump`, `refs`, `test`, and `rename`; give it the standard library with
+`prog/` is the compiler again, written in Ovid (across seven
+packages: AST/module parser, typechecker, lowering, x86-64 assembler, ELF writer, code generator, and CLI). It reads `ovid.mod` and `.ov` files itself and offers
+`check`, `build`, `dump`, `refs`, `test`, `rename`, and `fetch`; give it the standard library with
 `--std <dir>`, since only the Go binary embeds it. Its `refs` prints what
 the Go toolchain's does, from the uses its checker records; the other
-agent commands (`show`, `grep`, `edit`, `move`, `verify`, `fetch`) exist
+agent commands (`show`, `grep`, `edit`, `move`, `verify`) exist
 only in the Go toolchain.
 
 ```sh
@@ -141,7 +141,7 @@ cmp /tmp/s1 /tmp/s2                        # byte-identical
 
 The two compilers emit byte-identical binaries for the same source, and
 `go test ./internal/tool -run TestSelfHost` checks it. The self-hosted
-compiler is about 334 KB (embedding pure-Ovid TLS 1.3 with AES-128-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA, and X.509 for `https://` `ovid.mod` `fetch` on top of the 234 KB HTTP/DNS baseline), and `TestSelfHostSize` fails if it outgrows its
+compiler is about 345 KB (344,487 bytes measured, including self-hosted `ovid fetch` and pure-Ovid TLS 1.3 with AES-128-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA, and X.509 for `https://` `ovid.mod` `fetch` on top of the 234 KB HTTP/DNS baseline), and `TestSelfHostSize` fails if it outgrows its
 budget. On starship (Ryzen 7 8745HS, 2026-10-04) it built `prog/` in 9 ms,
 against 27 ms for the Go one, and a generated program of 100,000 funcs
 (300,000 lines) in 0.57 s against 2.25 s. One command measures all of it:

@@ -141,3 +141,11 @@ func TestPkgConst(io *ovid/io.Cap) i64 {
   }
   return 0
 }
+
+func TestShaHex(io *ovid/io.Cap) i64 {
+  var h bytes = ShaHex(io, "abc")
+  if !ValidHex64(h) || !ovid/mem.Eq(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+    return 1
+  }
+  return 0
+}

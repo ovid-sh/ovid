@@ -2,8 +2,8 @@
 
 What a program driving `ovid` can rely on. `ovid help commands` lists each
 command's fields; this file is the contract they share. It describes the Go
-toolchain (`cmd/ovid`); the self-hosted compiler in `prog/` implements only
-`check`, `build`, `dump`, `test`, `refs`, and `rename` (text only, no paging).
+toolchain (`cmd/ovid`); the self-hosted compiler in `prog/` implements
+`check`, `build`, `dump`, `test`, `refs`, `rename` (text only, no paging), and `fetch`.
 
 ## Output
 
@@ -213,6 +213,8 @@ below. Codes:
 | `spec` | malformed `@requires`, `@ensures`, `@invariant`, or `@assert` verification comment (nothing was written on `--verify` edits or `--verify-elide` builds) | |
 | `compile`, `run`, `dump` | the backend, the launch (the program could not be placed or started; see above), or the dump failed | |
 | `init`, `exists` | init could not write, or `ovid.mod` already exists | |
+
+Notice that `ovid fetch` also emits per-entry `{"fact":"error","code":...}` records before its `"summary"` line: `"unpinned"` (when `--verify` sees an unpinned `fetch` entry) or `"fetch"` (network, HTTP status, checksum mismatch, or offline cache miss).
 
 ## Diagnostics
 
@@ -503,3 +505,28 @@ not parse is a `usage` error), then fails with `lock_timeout`. Files
 are written to temp files, fsynced, and renamed into place. A write still
 starts from what the command read: an agent that read a node before another
 agent changed it is caught by `expect` (exit 2), not by the lock.
+
+## Fetch
+
+`ovid fetch [dir] [--pin] [--verify] [--offline]` resolves every `fetch`
+directive declared in `ovid.mod` (in source order) into `.ovid/cache/<sha256>.ov`.
+`--pin` and `--verify` cannot be combined (`"error":"usage"`, exit 64).
+Under `--pin`, `ovid fetch` takes the exclusive `ovid.mod` flock before
+reading and atomically rewrites `ovid.mod` to append `sha256:<hex>` to any
+unpinned entry while preserving comments and line endings; `--verify`
+requires every entry to already have a pin; `--offline` reads strictly from
+`.ovid/cache`. Custom TLS roots may be supplied via `OVID_CA_FILE`. Each
+resolved entry prints one record:
+
+```json
+{"fact":"fetch","pkg":PKG,"url":URL,"sha256":HEX,"pinned":BOOL,"cached":BOOL,"bytes":N}
+```
+
+And the closing line summarizes all entries:
+
+```json
+{"fact":"summary","ok":true,"total":N,"fetched":N,"cached":N,"pinned":N,"pinned_written":N}
+```
+
+On failures, failed entries emit `{"fact":"error","code":"unpinned"|"fetch","pkg":PKG,"url":URL,"message":TEXT}`
+and the closing line reports `"ok":false,"errors":N` (exit 1).

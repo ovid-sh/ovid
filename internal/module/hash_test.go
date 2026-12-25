@@ -62,9 +62,9 @@ func TestDigestOfOneDeclTouchesOneDecl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := m.Index()["fn:ovid/sha.Add"]
+	l := m.Index()["fn:ovid/asm.PutU64"]
 	if l == nil {
-		t.Fatal("no fn:ovid/sha.Add")
+		t.Fatal("no fn:ovid/asm.PutU64")
 	}
 	var first *Loc
 	for _, o := range m.Locs() {

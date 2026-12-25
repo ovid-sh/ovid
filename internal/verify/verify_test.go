@@ -358,8 +358,8 @@ func TestVerifyRealOvidCode(t *testing.T) {
 	t.Logf("skip reasons: %+v", reasons)
 
 	for _, id := range []string{
-		"fn:ovid/sha.HexDig",
-		"fn:ovid/sha.Add",
+		"fn:ovid/crypto.shaHexDig",
+		"fn:ovid/crypto.shaAdd32",
 		"fn:ovid/io.Code",
 		"fn:ovid/io.ErrText",
 		"fn:ovid/io.DirLen",
