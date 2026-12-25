@@ -658,4 +658,59 @@ func main(io *ovid/io.Cap) i64 {
 			t.Fatalf("expected unproved statement in Mixed to trap on overflow")
 		}
 	})
+
+	t.Run("elides_std_helpers_and_matches_runtime", func(t *testing.T) {
+		needZ3(t)
+		src := `package demo
+import ovid/io
+import ovid/mem
+import ovid/http
+import ovid/crypto
+
+func main(io *ovid/io.Cap) i64 {
+  var ok1 bool = ovid/mem.Eq("ovid", "ovid")
+  var ok2 bool = ovid/crypto.ConstEq("secret", "secret")
+  var c *ovid/http.Client = ovid/http.NewClient(io)
+  var t0 i64 = ovid/http.SetTimeoutMs(c, 5000)
+  if ok1 && ok2 && t0 == 0 {
+    ovid/io.Print(io, "std-elide-ok")
+    return 0
+  }
+  return 1
+}
+`
+		dir := mkmod(t, map[string]string{"demo/main.ov": src})
+		defOut := filepath.Join(t.TempDir(), "def.bin")
+		elideOut := filepath.Join(t.TempDir(), "elide.bin")
+
+		var defBuf, elideBuf bytes.Buffer
+		if code := Build(dir, defOut, &defBuf); code != ExitOK {
+			t.Fatalf("default Build exit=%d, out:\n%s", code, defBuf.String())
+		}
+		if code := BuildWith(dir, BuildOpts{Out: elideOut, VerifyElide: true}, &elideBuf); code != ExitOK {
+			t.Fatalf("BuildWith --verify-elide exit=%d, out:\n%s", code, elideBuf.String())
+		}
+		elideSum := last(t, elideBuf.String())
+		ve, ok := elideSum["verify_elide"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing verify_elide receipt: %v", elideSum)
+		}
+		if int(ve["elided_checks"].(float64)) <= 0 {
+			t.Fatalf("expected elided_checks > 0, got %v", ve)
+		}
+		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			return
+		}
+		gotDef, err := exec.Command(defOut).Output()
+		if err != nil {
+			t.Fatalf("run default binary: %v", err)
+		}
+		gotElide, err := exec.Command(elideOut).Output()
+		if err != nil {
+			t.Fatalf("run elided binary: %v", err)
+		}
+		if string(gotDef) != "std-elide-ok" || string(gotElide) != string(gotDef) {
+			t.Fatalf("stdout mismatch: default=%q elided=%q", gotDef, gotElide)
+		}
+	})
 }

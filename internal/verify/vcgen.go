@@ -214,7 +214,7 @@ func (v *vcgen) checkSupported() string {
 		}
 		switch n.Op {
 		case "var", "var2":
-			if !isSupportedType(n.Type) {
+			if n.Type != "" && !isSupportedType(n.Type) {
 				reason = "unsupported local type: " + n.Type
 				return
 			}

@@ -339,3 +339,53 @@ func main(io *ovid/io.Cap) i64 {
 		}
 	})
 }
+
+func TestComputeElisionsStd(t *testing.T) {
+	src := `package demo
+import ovid/io
+import ovid/mem
+import ovid/http
+import ovid/crypto
+
+func CheckHelpers(io *ovid/io.Cap) i64 {
+  if !ovid/mem.Eq("ok", "ok") {
+    return 1
+  }
+  if !ovid/crypto.ConstEq("abc", "abc") {
+    return 2
+  }
+  var c *ovid/http.Client = ovid/http.NewClient(io)
+  if c == 0 as *ovid/http.Client {
+    return 3
+  }
+  ovid/http.SetTimeoutMs(c, 5000)
+  return 0
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return CheckHelpers(io)
+}
+`
+	plan := computeElisionsFor(t, src)
+	for _, fn := range []string{
+		"fn:ovid/mem.Eq",
+		"fn:ovid/crypto.ConstEq",
+		"fn:ovid/http.SetTimeoutMs",
+		"fn:demo.CheckHelpers",
+	} {
+		if !plan.Funcs[fn] {
+			t.Fatalf("expected proved %s in plan.Funcs, got %+v", fn, plan)
+		}
+	}
+	for _, skippedFn := range []string{
+		"fn:ovid/io.Alloc",
+		"fn:ovid/io.ReadFile",
+	} {
+		if plan.Funcs[skippedFn] {
+			t.Fatalf("skipped %s must NOT be in plan.Funcs", skippedFn)
+		}
+	}
+	if len(plan.ElidedFuncs) == 0 || plan.Proved == 0 {
+		t.Fatalf("expected non-zero ElidedFuncs and Proved, got %+v", plan)
+	}
+}

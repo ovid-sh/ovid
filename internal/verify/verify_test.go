@@ -711,3 +711,44 @@ func main(io *ovid/io.Cap) i64 {
 		}
 	}
 }
+
+func TestVerifyVar2DiscardFirst(t *testing.T) {
+	src := `package demo
+import ovid/io
+
+// @ensures len(result) == len(s) && ((len(s) == 0 && err == 1) || (len(s) > 0 && err == 0))
+func NeedNonEmpty(s bytes) (bytes, i64) {
+  if len(s) == 0 {
+    return bytes(0, 0), 1
+  }
+  return s, 0
+}
+
+// @ensures result == 0 || result == 1
+func DiscardFirst(s bytes) i64 {
+  var _, err i64 = NeedNonEmpty(s)
+  return err
+}
+
+// @ensures result == 0 || result == len(s)
+func DiscardSecond(s bytes) i64 {
+  var b bytes, _ = NeedNonEmpty(s)
+  return len(b)
+}
+
+func main(io *ovid/io.Cap) i64 {
+  return DiscardFirst("ok") + DiscardSecond("ok") - 2
+}
+`
+	res := verifyMap(t, map[string]string{"demo/main.ov": src})
+	for _, fn := range []string{
+		"fn:demo.NeedNonEmpty",
+		"fn:demo.DiscardFirst",
+		"fn:demo.DiscardSecond",
+		"fn:demo.main",
+	} {
+		if r := res[fn]; r.Status != "proved" {
+			t.Fatalf("%s: want proved, got %+v", fn, r)
+		}
+	}
+}
