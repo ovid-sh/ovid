@@ -167,8 +167,10 @@ func validHostname(h bytes) bool {
   }
   var allDigitDot bool = true
   var i i64 = 0
+  // @invariant 0 <= i && i <= n
   while i < n {
     var ls i64 = i
+    // @invariant ls <= i && i <= n
     while i < n && h[i] != 46 {
       var ch i64 = h[i]
       var digit bool = ch >= 48 && ch <= 57
@@ -211,6 +213,7 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
     return 0 as *URL, ERR_URL
   }
   var i i64 = 0
+  // @invariant 0 <= i && i <= n
   while i < n {
     if raw[i] < 33 || raw[i] == 127 {
       return 0 as *URL, ERR_URL
@@ -219,10 +222,12 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
   }
   // Drop any #fragment so it is never sent on the wire.
   var lim i64 = start
+  // @invariant start <= lim && lim <= n
   while lim < n && raw[lim] != 35 {
     lim = lim + 1
   }
   var authEnd i64 = start
+  // @invariant start <= authEnd && authEnd <= lim
   while authEnd < lim && raw[authEnd] != 47 && raw[authEnd] != 63 {
     if raw[authEnd] == 64 {
       return 0 as *URL, ERR_URL
@@ -235,6 +240,7 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
   var auth bytes = raw[start:authEnd]
   var colon i64 = -1
   i = 0
+  // @invariant 0 <= i && i <= len(auth) && (colon == -1 || (0 <= colon && colon < i))
   while i < len(auth) {
     if auth[i] == 58 {
       if colon >= 0 {
@@ -253,19 +259,26 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
     }
     port = 0
     i = 0
+    // @invariant 0 <= i && i <= len(pstr) && 0 <= port && port <= 65535
     while i < len(pstr) {
       var d i64 = pstr[i]
       if d < 48 || d > 57 {
         return 0 as *URL, ERR_URL
       }
       port = (port * 10) + (d - 48)
+      if port > 65535 {
+        return 0 as *URL, ERR_URL
+      }
       i = i + 1
     }
-    if port < 1 || port > 65535 {
+    if port < 1 {
       return 0 as *URL, ERR_URL
     }
   }
   var u *URL = ovid/io.Alloc(io, sizeof(URL)) as *URL
+  if u == 0 as *URL {
+    return 0 as *URL, ERR_URL
+  }
   var parsed i64, pe i64 = ovid/io.ParseIPv4(hostName)
   if pe == 0 {
     u.ip = parsed
@@ -293,6 +306,7 @@ func ParseURL(io *ovid/io.Cap, raw bytes) (*URL, i64) {
   return u, 0
 }
 
+// @ensures -1 <= result && result <= 15
 func hexVal(c i64) i64 {
   if c >= 48 && c <= 57 {
     return c - 48
@@ -307,15 +321,23 @@ func hexVal(c i64) i64 {
 }
 
 func decodeChunked(io *ovid/io.Cap, src bytes, maxBytes i64) (bytes, i64) {
+  if maxBytes < 0 || maxBytes > MAX_RESPONSE {
+    return src[0:0], ERR_TOO_LARGE
+  }
   var out *ovid/mem.Buf = ovid/mem.New(io, 256)
+  if out == 0 as *ovid/mem.Buf {
+    return src[0:0], ERR_SYNTAX
+  }
   var pos i64 = 0
   var n i64 = len(src)
+  // @invariant 0 <= pos && pos <= n
   while true {
     var le i64 = lineEnd(src, pos)
     if le < 0 {
       return src[0:0], ERR_SYNTAX
     }
     var semi i64 = pos
+    // @invariant pos <= semi && semi <= le
     while semi < le && src[semi] != 59 {
       semi = semi + 1
     }
@@ -324,23 +346,25 @@ func decodeChunked(io *ovid/io.Cap, src bytes, maxBytes i64) (bytes, i64) {
     }
     var sz i64 = 0
     var i i64 = pos
+    // @invariant pos <= i && i <= semi && 0 <= sz && sz <= maxBytes
     while i < semi {
       var hv i64 = hexVal(src[i])
       if hv < 0 {
         return src[0:0], ERR_SYNTAX
       }
-      if sz > maxBytes {
+      if sz > (maxBytes >> 4) {
         return src[0:0], ERR_TOO_LARGE
       }
       sz = (sz << 4) | hv
+      if sz > maxBytes {
+        return src[0:0], ERR_TOO_LARGE
+      }
       i = i + 1
-    }
-    if sz > maxBytes {
-      return src[0:0], ERR_TOO_LARGE
     }
     pos = le + 2
     if sz == 0 {
       // Consume optional trailers through the terminating empty CRLF line.
+      // @invariant 0 <= pos && pos <= n
       while true {
         var te i64 = lineEnd(src, pos)
         if te < 0 {
@@ -352,10 +376,10 @@ func decodeChunked(io *ovid/io.Cap, src bytes, maxBytes i64) (bytes, i64) {
         pos = te + 2
       }
     }
-    if out.len + sz > maxBytes {
+    if out.len < 0 || sz > maxBytes - out.len {
       return src[0:0], ERR_TOO_LARGE
     }
-    if (pos + sz) + 2 > n || src[pos + sz] != 13 || src[(pos + sz) + 1] != 10 {
+    if (n - pos) < 2 || sz > ((n - pos) - 2) || src[pos + sz] != 13 || src[(pos + sz) + 1] != 10 {
       return src[0:0], ERR_SYNTAX
     }
     ovid/mem.WBytes(io, out, src[pos : pos + sz])
@@ -365,6 +389,9 @@ func decodeChunked(io *ovid/io.Cap, src bytes, maxBytes i64) (bytes, i64) {
 }
 
 func parseReply(io *ovid/io.Cap, raw bytes, maxBytes i64) *Reply {
+  if maxBytes < 0 || maxBytes > MAX_RESPONSE {
+    return failReply(io, ERR_TOO_LARGE, 0)
+  }
   var e1 i64 = lineEnd(raw, 0)
   if e1 < 12 {
     return failReply(io, ERR_SYNTAX, 0)
@@ -378,6 +405,7 @@ func parseReply(io *ovid/io.Cap, raw bytes, maxBytes i64) *Reply {
   }
   var st i64 = 0
   var i i64 = 9
+  // @invariant 9 <= i && i <= 12 && 0 <= st && st <= 999 && (i != 9 || st == 0) && (i != 10 || st <= 9) && (i != 11 || st <= 99)
   while i < 12 {
     var d i64 = raw[i]
     if d < 48 || d > 57 {
@@ -394,6 +422,8 @@ func parseReply(io *ovid/io.Cap, raw bytes, maxBytes i64) *Reply {
   var blankPos i64 = -1
   var hasCL bool = false
   var hasTE bool = false
+  // @invariant 0 <= hdrStart && hdrStart <= pos && pos <= len(raw)
+  // @invariant blankPos == -1 || (hdrStart <= blankPos && blankPos <= len(raw) - 2)
   while blankPos < 0 {
     var e i64 = lineEnd(raw, pos)
     if e < 0 {
@@ -403,6 +433,7 @@ func parseReply(io *ovid/io.Cap, raw bytes, maxBytes i64) *Reply {
       blankPos = pos
     } else {
       var col i64 = pos
+      // @invariant pos <= col && col <= e
       while col < e && raw[col] != 58 {
         col = col + 1
       }
@@ -456,6 +487,9 @@ func parseReply(io *ovid/io.Cap, raw bytes, maxBytes i64) *Reply {
     body = copyOf(io, bodyRaw)
   }
   var rep *Reply = ovid/io.Alloc(io, sizeof(Reply)) as *Reply
+  if rep == 0 as *Reply {
+    return failReply(io, ERR_SYNTAX, 0)
+  }
   rep.status = st
   rep.hdr = copyOf(io, hdrSlice)
   rep.body = body
@@ -631,21 +665,27 @@ func resolveLocation(io *ovid/io.Cap, cur *URL, loc bytes) (*URL, i64) {
   if (len(loc) >= 7 && lowerEq(loc[0:7], "http://")) || (len(loc) >= 8 && lowerEq(loc[0:8], "https://")) {
     return ParseURL(io, loc)
   }
-  if len(loc) == 0 || loc[0] != 47 {
+  if cur == 0 as *URL || len(loc) == 0 || loc[0] != 47 {
     return 0 as *URL, ERR_URL
   }
+  var n i64 = len(loc)
   var i i64 = 0
-  while i < len(loc) {
+  // @invariant 0 <= i && i <= n
+  while i < n {
     if loc[i] < 33 || loc[i] == 127 {
       return 0 as *URL, ERR_URL
     }
     i = i + 1
   }
   var lim i64 = 0
-  while lim < len(loc) && loc[lim] != 35 {
+  // @invariant 0 <= lim && lim <= n
+  while lim < n && loc[lim] != 35 {
     lim = lim + 1
   }
   var nextU *URL = ovid/io.Alloc(io, sizeof(URL)) as *URL
+  if nextU == 0 as *URL {
+    return 0 as *URL, ERR_URL
+  }
   nextU.ip = cur.ip
   nextU.port = cur.port
   nextU.hasIP = cur.hasIP
@@ -659,17 +699,21 @@ func resolveLocation(io *ovid/io.Cap, cur *URL, loc bytes) (*URL, i64) {
 func nextHeaders(io *ovid/io.Cap, hdr bytes, dropCreds bool, dropBody bool) bytes {
   var b *ovid/mem.Buf = ovid/mem.New(io, len(hdr))
   var pos i64 = 0
-  while pos < len(hdr) {
+  var n i64 = len(hdr)
+  // @invariant 0 <= pos && pos <= n
+  while pos < n {
     var col i64 = pos
-    while col < len(hdr) && hdr[col] != 58 {
+    // @invariant pos <= col && col <= n
+    while col < n && hdr[col] != 58 {
       col = col + 1
     }
     var le i64 = pos
-    while le < len(hdr) && hdr[le] != 10 {
+    // @invariant pos <= le && le <= n
+    while le < n && hdr[le] != 10 {
       le = le + 1
     }
     var end i64 = le
-    if end < len(hdr) {
+    if end < n {
       end = end + 1
     }
     var name bytes = hdr[pos:col]

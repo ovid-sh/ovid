@@ -752,3 +752,114 @@ func main(io *ovid/io.Cap) i64 {
 		}
 	}
 }
+
+func TestStdParsersVerified(t *testing.T) {
+	needZ3(t)
+	m := loadTestModule(t, map[string]string{
+		"demo/main.ov": `package demo
+import ovid/io
+import ovid/http
+import ovid/crypto
+import ovid/tls
+
+func main(io *ovid/io.Cap) i64 {
+  return 0
+}
+`,
+	})
+	ms, err := ExtractModuleSpecs(m)
+	if err != nil {
+		t.Fatalf("ExtractModuleSpecs: %v", err)
+	}
+
+	wantFuncs := []string{
+		// ovid/io DNS & IPv4 parsers
+		"fn:ovid/io.ParseIPv4",
+		"fn:ovid/io.eqFoldASCII",
+		"fn:ovid/io.LookupHosts",
+		"fn:ovid/io.skipDNSName",
+		"fn:ovid/io.u16BE",
+		"fn:ovid/io.parseDNSResp",
+		// ovid/http request, reply, URL, header & chunked framing parsers
+		"fn:ovid/http.lineEnd",
+		"fn:ovid/http.findHeader",
+		"fn:ovid/http.value",
+		"fn:ovid/http.lowerEq",
+		"fn:ovid/http.validName",
+		"fn:ovid/http.validValue",
+		"fn:ovid/http.parseLen",
+		"fn:ovid/http.findHeadEnd",
+		"fn:ovid/http.validHostname",
+		"fn:ovid/http.hexVal",
+		"fn:ovid/http.ParseURL",
+		"fn:ovid/http.decodeChunked",
+		"fn:ovid/http.resolveLocation",
+		"fn:ovid/http.isRedirectStatus",
+		"fn:ovid/http.nextHeaders",
+		"fn:ovid/http.parseReply",
+		"fn:ovid/http.Parse",
+		"fn:ovid/http.parse",
+		// ovid/crypto ASN.1 DER, PEM/Base64, time, RFC 6125 hostname & chain policy parsers
+		"fn:ovid/crypto.asnRead",
+		"fn:ovid/crypto.asnExpect",
+		"fn:ovid/crypto.dec2",
+		"fn:ovid/crypto.isLeapYear",
+		"fn:ovid/crypto.monthDays",
+		"fn:ovid/crypto.parseASN1Time",
+		"fn:ovid/crypto.b64Val",
+		"fn:ovid/crypto.decodeBase64",
+		"fn:ovid/crypto.trimCR",
+		"fn:ovid/crypto.foldASCII",
+		"fn:ovid/crypto.eqFoldASCII",
+		"fn:ovid/crypto.countDots",
+		"fn:ovid/crypto.matchDNSName",
+		"fn:ovid/crypto.CertMatchHost",
+		"fn:ovid/crypto.parsePSSParams",
+		"fn:ovid/crypto.parseSigAlgID",
+		"fn:ovid/crypto.isRootAllowed",
+		"fn:ovid/crypto.isInterAllowed",
+		"fn:ovid/crypto.LoadCertChainPEM",
+		"fn:ovid/crypto.LoadPrivateKeyPEM",
+		// ovid/tls RFC 8446 wire & handshake parsers
+		"fn:ovid/tls.u16",
+		"fn:ovid/tls.u24",
+		"fn:ovid/tls.recordNonce",
+		"fn:ovid/tls.parseServerHello",
+		"fn:ovid/tls.parseCertificateList",
+		"fn:ovid/tls.parseClientHello",
+	}
+
+	wantSet := make(map[string]bool, len(wantFuncs))
+	var targets []FuncTarget
+	for _, id := range wantFuncs {
+		wantSet[id] = true
+	}
+	for pi := range m.Prog.Packages {
+		pkg := &m.Prog.Packages[pi]
+		for fi := range pkg.Funcs {
+			fn := &pkg.Funcs[fi]
+			if wantSet[fn.ID] {
+				targets = append(targets, FuncTarget{Pkg: pkg, Fn: fn})
+			}
+		}
+	}
+	if len(targets) != len(wantFuncs) {
+		t.Fatalf("resolved %d std parser targets, want %d", len(targets), len(wantFuncs))
+	}
+
+	results, err := VerifyFuncs(m, ms, targets, Options{TimeoutMS: 2000})
+	if err != nil {
+		t.Fatalf("VerifyFuncs: %v", err)
+	}
+	byID := make(map[string]FuncResult, len(results))
+	for _, r := range results {
+		byID[r.Func] = r
+	}
+	for _, id := range wantFuncs {
+		r, ok := byID[id]
+		if !ok || r.Status != "proved" || len(r.Failures) > 0 {
+			b, _ := json.Marshal(r)
+			t.Fatalf("%s: want proved with 0 failures, got %s (present=%v)", id, b, ok)
+		}
+	}
+}

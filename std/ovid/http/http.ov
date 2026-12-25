@@ -403,6 +403,9 @@ func zero(p i64, n i64) i64 {
 // bytes afterwards. For bytes that are not a request it returns an ERR_
 // value, which Err reports too, and r is left empty.
 func Parse(r *Request, req bytes) i64 {
+  if r == 0 as *Request {
+    return ERR_SYNTAX
+  }
   var e i64 = parse(r, req)
   if e != 0 {
     var none bytes = req[0:0]
@@ -416,12 +419,16 @@ func Parse(r *Request, req bytes) i64 {
 }
 
 func parse(r *Request, p bytes) i64 {
+  if r == 0 as *Request {
+    return ERR_SYNTAX
+  }
   var eol i64 = lineEnd(p, 0)
   if eol < 0 {
     return ERR_SYNTAX
   }
   // METHOD SP target SP HTTP/1.x
   var sp1 i64 = 0
+  // @invariant 0 <= sp1 && sp1 <= eol
   while sp1 < eol && tchar(p[sp1]) {
     sp1 = sp1 + 1
   }
@@ -429,6 +436,7 @@ func parse(r *Request, p bytes) i64 {
     return ERR_SYNTAX
   }
   var sp2 i64 = sp1 + 1
+  // @invariant sp1 < sp2 && sp2 <= eol
   while sp2 < eol && p[sp2] > 32 && p[sp2] < 127 {
     sp2 = sp2 + 1
   }
@@ -445,8 +453,10 @@ func parse(r *Request, p bytes) i64 {
   var hs i64 = eol + 2
   var at i64 = hs
   var end i64 = lineEnd(p, at)
+  // @invariant 0 <= hs && hs <= at && at <= len(p) && (end == -1 || (at <= end && end <= len(p) - 2))
   while end > at {
     var c i64 = at
+    // @invariant at <= c && c <= end
     while c < end && tchar(p[c]) {
       c = c + 1
     }
@@ -476,10 +486,13 @@ func parse(r *Request, p bytes) i64 {
   }
   // A second Content-Length is refused, even an equal one.
   var after i64 = cl
-  while r.hdr[after] != 10 {
+  // @invariant 0 <= after && after <= len(r.hdr)
+  while after < len(r.hdr) && r.hdr[after] != 10 {
     after = after + 1
   }
-  after = after + 1
+  if after < len(r.hdr) {
+    after = after + 1
+  }
   if findHeader(r.hdr[after:len(r.hdr)], "content-length") >= 0 {
     return ERR_SYNTAX
   }
@@ -586,9 +599,15 @@ func reason(io *ovid/io.Cap, b *ovid/mem.Buf, s i64) i64 {
 
 // lineEnd is the offset of the CRLF that ends the line starting at off,
 // or -1 when there is none. A bare CR or LF in the line is -1 too.
+// @ensures result == -1 || (off <= result && result <= len(p) - 2)
 func lineEnd(p bytes, off i64) i64 {
+  var n i64 = len(p)
+  if off < 0 || off >= n {
+    return -1
+  }
   var i i64 = off
-  while (i + 1) < len(p) {
+  // @invariant 0 <= off && off <= i && i <= n
+  while (n - i) > 1 {
     var c i64 = p[i]
     if c == 13 {
       if p[i + 1] == 10 {
@@ -606,20 +625,27 @@ func lineEnd(p bytes, off i64) i64 {
 
 // findHeader is the offset of the header line named name (any case) among
 // the "Name: value\r\n" lines h, or -1.
+// @ensures result == -1 || (0 <= result && result < len(h))
 func findHeader(h bytes, name bytes) i64 {
+  var n i64 = len(h)
   var at i64 = 0
-  while at < len(h) {
+  // @invariant 0 <= at && at <= n
+  while at < n {
     var c i64 = at
-    while c < len(h) && h[c] != 58 {
+    // @invariant at <= c && c <= n
+    while c < n && h[c] != 58 {
       c = c + 1
     }
     if lowerEq(h[at:c], name) {
       return at
     }
-    while at < len(h) && h[at] != 10 {
+    // @invariant 0 <= at && at <= n
+    while at < n && h[at] != 10 {
       at = at + 1
     }
-    at = at + 1
+    if at < n {
+      at = at + 1
+    }
   }
   return -1
 }
@@ -636,19 +662,27 @@ func headerIn(h bytes, name bytes) bytes {
 
 // value is the value of the header line at off among the lines h: past
 // the colon and any blanks, before any trailing blanks and the CRLF.
+// @requires 0 <= off && off < len(h)
 func value(h bytes, off i64) bytes {
+  var n i64 = len(h)
   var i i64 = off
-  while i < len(h) && h[i] != 58 {
+  // @invariant 0 <= i && i <= n
+  while i < n && h[i] != 58 {
     i = i + 1
   }
-  i = i + 1
-  while i < len(h) && (h[i] == 32 || h[i] == 9) {
+  if i < n {
+    i = i + 1
+  }
+  // @invariant 0 <= i && i <= n
+  while i < n && (h[i] == 32 || h[i] == 9) {
     i = i + 1
   }
   var e i64 = i
-  while e < len(h) && h[e] != 13 {
+  // @invariant 0 <= i && i <= e && e <= n
+  while e < n && h[e] != 13 {
     e = e + 1
   }
+  // @invariant 0 <= i && i <= e && e <= n
   while e > i && (h[e - 1] == 32 || h[e - 1] == 9) {
     e = e - 1
   }
@@ -669,6 +703,7 @@ func lowerEq(a bytes, b bytes) bool {
     return false
   }
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(a)
   while i < len(a) {
     if lower(a[i]) != lower(b[i]) {
       return false
@@ -699,6 +734,7 @@ func validName(name bytes) bool {
     return false
   }
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(name)
   while i < len(name) {
     if !tchar(name[i]) {
       return false
@@ -713,6 +749,7 @@ func validName(name bytes) bool {
 // and NUL among them) and DEL are refused.
 func validValue(v bytes) bool {
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(v)
   while i < len(v) {
     var c i64 = v[i]
     if (c < 32 && c != 9) || c == 127 {
@@ -725,12 +762,14 @@ func validValue(v bytes) bool {
 
 // parseLen is the decimal number in s, -1 when it is not all digits, or
 // -2 when the number is past MAX_REQUEST.
+// @ensures -2 <= result && result <= 8388608
 func parseLen(s bytes) i64 {
   if len(s) <= 0 {
     return -1
   }
   var v i64 = 0
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(s) && 0 <= v && v <= 83886089
   while i < len(s) {
     var c i64 = s[i]
     if c < 48 || c > 57 {

@@ -122,10 +122,14 @@ func wU24(io *ovid/io.Cap, b *ovid/mem.Buf, v i64) i64 {
   return 0
 }
 
+// @requires 0 <= off && off <= len(b) - 2
+// @ensures 0 <= result && result <= 65535
 func u16(b bytes, off i64) i64 {
   return (b[off] << 8) | b[off + 1]
 }
 
+// @requires 0 <= off && off <= len(b) - 3
+// @ensures 0 <= result && result <= 16777215
 func u24(b bytes, off i64) i64 {
   return ((b[off] << 16) | (b[off + 1] << 8)) | b[off + 2]
 }
@@ -224,11 +228,15 @@ func deriveTrafficKeys(io *ovid/io.Cap, cipher i64, traffic bytes) (*recKeys, i6
 
 func recordNonce(io *ovid/io.Cap, iv bytes, seq i64) bytes {
   var out bytes = copyBytes(io, iv)
+  if len(out) != 12 {
+    return out
+  }
   var i i64 = 0
+  // @invariant 0 <= i && i <= 8 && len(out) == 12
   while i < 8 {
     var sh i64 = (7 - i) * 8
     var sb i64 = (seq >> sh) & 255
-    store8(ptr(out) + 4 + i, out[4 + i] ^ sb)
+    out[4 + i] = out[4 + i] ^ sb
     i = i + 1
   }
   return out
@@ -453,16 +461,16 @@ func parseServerHello(io *ovid/io.Cap, hs bytes) (*shResult, i64) {
     return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var blen i64 = u24(hs, 1)
-  if (4 + blen) != len(hs) {
+  if (len(hs) - 4) != blen {
     return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var b bytes = hs[4:len(hs)]
-  if u16(b, 0) != 0x0303 || isHelloRetryRandom(io, b[2:34]) {
+  if len(b) < 38 || u16(b, 0) != 0x0303 || isHelloRetryRandom(io, b[2:34]) {
     return 0 as *shResult, ERR_TLS_VERSION
   }
   var sidLen i64 = b[34]
   var pos i64 = 35 + sidLen
-  if sidLen > 32 || (pos + 5) > len(b) {
+  if sidLen > 32 || (len(b) - pos) < 5 {
     return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var cipher i64 = u16(b, pos)
@@ -471,20 +479,21 @@ func parseServerHello(io *ovid/io.Cap, hs bytes) (*shResult, i64) {
   }
   var extLen i64 = u16(b, pos + 3)
   var extStart i64 = pos + 5
-  if (extStart + extLen) != len(b) {
+  if (len(b) - extStart) != extLen {
     return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var gotVer bool = false
   var peerPub bytes = hs[0:0]
   var ep i64 = extStart
+  // @invariant extStart <= ep && ep <= len(b)
   while ep < len(b) {
-    if (ep + 4) > len(b) {
+    if (len(b) - ep) < 4 {
       return 0 as *shResult, ERR_TLS_PROTOCOL
     }
     var etype i64 = u16(b, ep)
     var elen i64 = u16(b, ep + 2)
     ep = ep + 4
-    if (ep + elen) > len(b) {
+    if elen > (len(b) - ep) {
       return 0 as *shResult, ERR_TLS_PROTOCOL
     }
     var ev bytes = b[ep : ep + elen]
@@ -505,6 +514,9 @@ func parseServerHello(io *ovid/io.Cap, hs bytes) (*shResult, i64) {
     return 0 as *shResult, ERR_TLS_VERSION
   }
   var res *shResult = ovid/io.Alloc(io, sizeof(shResult)) as *shResult
+  if res == 0 as *shResult {
+    return 0 as *shResult, ERR_TLS_CRYPTO
+  }
   res.peerPub = peerPub
   res.cipher = cipher
   return res, 0
@@ -515,34 +527,38 @@ func parseCertificateList(io *ovid/io.Cap, body bytes) (*ovid/crypto.Cert, i64) 
     return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
   }
   var ctxLen i64 = body[0]
+  if ctxLen > (len(body) - 1) {
+    return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
+  }
   var pos i64 = 1 + ctxLen
-  if (pos + 3) > len(body) {
+  if (len(body) - pos) < 3 {
     return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
   }
   var listLen i64 = u24(body, pos)
   pos = pos + 3
-  if (pos + listLen) != len(body) || listLen == 0 {
+  if listLen == 0 || (len(body) - pos) != listLen {
     return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
   }
   var leaf *ovid/crypto.Cert = 0 as *ovid/crypto.Cert
   var tail *ovid/crypto.Cert = 0 as *ovid/crypto.Cert
+  // @invariant 0 <= pos && pos <= len(body) && ((leaf == 0 as *ovid/crypto.Cert && tail == 0 as *ovid/crypto.Cert) || (leaf != 0 as *ovid/crypto.Cert && tail != 0 as *ovid/crypto.Cert))
   while pos < len(body) {
-    if (pos + 3) > len(body) {
+    if (len(body) - pos) < 3 {
       return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
     }
     var clen i64 = u24(body, pos)
     pos = pos + 3
-    if clen == 0 || (pos + clen + 2) > len(body) {
+    if clen == 0 || (len(body) - pos) < 2 || clen > ((len(body) - pos) - 2) {
       return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
     }
     var cert *ovid/crypto.Cert, ce i64 = ovid/crypto.ParseCertDER(io, body[pos : pos + clen])
-    if ce != 0 {
+    if ce != 0 || cert == 0 as *ovid/crypto.Cert {
       return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
     }
     pos = pos + clen
     var exLen i64 = u16(body, pos)
     pos = pos + 2
-    if (pos + exLen) > len(body) {
+    if exLen > (len(body) - pos) {
       return 0 as *ovid/crypto.Cert, ERR_TLS_CERT
     }
     pos = pos + exLen

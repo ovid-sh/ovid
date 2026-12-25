@@ -1223,6 +1223,7 @@ func IPv4(a i64, b i64, c i64, d i64) i64 {
 }
 
 // ParseIPv4 parses dotted-quad s into a packed IPv4 address, returning (ip, 0) or (0, E_INVAL).
+// @ensures err != 0 || (0 <= result && result <= 4294967295)
 func ParseIPv4(s bytes) (i64, i64) {
   var n i64 = len(s)
   if n < 7 || n > 15 {
@@ -1231,6 +1232,11 @@ func ParseIPv4(s bytes) (i64, i64) {
   var ip i64 = 0
   var oct i64 = 0
   var i i64 = 0
+  // @invariant 0 <= oct && oct <= 4 && 0 <= i && i <= n && 0 <= ip && ip <= 4294967295
+  // @invariant oct > 0 || ip == 0
+  // @invariant oct != 1 || ip <= 255
+  // @invariant oct != 2 || ip <= 65535
+  // @invariant oct != 3 || ip <= 16777215
   while oct < 4 {
     if i >= n {
       return 0, E_INVAL
@@ -1238,6 +1244,7 @@ func ParseIPv4(s bytes) (i64, i64) {
     var val i64 = 0
     var digits i64 = 0
     var zeroLead bool = s[i] == 48
+    // @invariant 0 <= i && i <= n && 0 <= val && val <= 255 && 0 <= digits && digits <= i
     while i < n && s[i] != 46 {
       var ch i64 = s[i]
       if ch < 48 || ch > 57 {
@@ -1431,6 +1438,7 @@ func eqFoldASCII(a bytes, b bytes) bool {
     return false
   }
   var i i64 = 0
+  // @invariant 0 <= i && i <= len(a)
   while i < len(a) {
     if asciiLower(a[i]) != asciiLower(b[i]) {
       return false
@@ -1451,31 +1459,39 @@ func LookupHosts(io *Cap, hostsText bytes, host bytes) (i64, i64) {
   }
   var n i64 = len(hostsText)
   var pos i64 = 0
+  // @invariant 0 <= pos && pos <= n
   while pos < n {
     var le i64 = pos
+    // @invariant pos <= le && le <= n
     while le < n && hostsText[le] != 10 && hostsText[le] != 35 {
       le = le + 1
     }
     var nextLine i64 = le
+    // @invariant le <= nextLine && nextLine <= n
     while nextLine < n && hostsText[nextLine] != 10 {
       nextLine = nextLine + 1
     }
     var p i64 = pos
+    // @invariant pos <= p && p <= le
     while p < le && isSpaceByte(hostsText[p]) {
       p = p + 1
     }
     var ipStart i64 = p
+    // @invariant ipStart <= p && p <= le
     while p < le && !isSpaceByte(hostsText[p]) {
       p = p + 1
     }
     if p > ipStart {
       var ip i64, pe i64 = ParseIPv4(hostsText[ipStart:p])
       if pe == 0 {
+        // @invariant pos <= p && p <= le
         while p < le {
+          // @invariant pos <= p && p <= le
           while p < le && isSpaceByte(hostsText[p]) {
             p = p + 1
           }
           var hs i64 = p
+          // @invariant hs <= p && p <= le
           while p < le && !isSpaceByte(hostsText[p]) {
             p = p + 1
           }
@@ -1484,6 +1500,9 @@ func LookupHosts(io *Cap, hostsText bytes, host bytes) (i64, i64) {
           }
         }
       }
+    }
+    if nextLine >= n {
+      break
     }
     pos = nextLine + 1
   }
@@ -1550,12 +1569,18 @@ func buildDNSQuery(io *Cap, host bytes, txid i64) (bytes, i64) {
 }
 
 // skipDNSName skips a possibly compressed DNS domain name at off, rejecting pointer loops.
+// @ensures result == -1 || (off < result && result <= len(pkt))
 func skipDNSName(pkt bytes, off i64) i64 {
-  var cur i64 = off
   var n i64 = len(pkt)
+  if off < 0 || off >= n {
+    return -1
+  }
+  var cur i64 = off
   var endOff i64 = -1
   var hops i64 = 0
   var steps i64 = 0
+  // @invariant 0 <= cur && cur <= n && 0 <= steps && steps <= 128 && 0 <= hops && hops <= 16
+  // @invariant (endOff == -1 && off <= cur) || (endOff >= 0 && off < endOff && endOff <= n)
   while cur < n && steps < 128 {
     steps = steps + 1
     var b i64 = pkt[cur]
@@ -1566,11 +1591,11 @@ func skipDNSName(pkt bytes, off i64) i64 {
       return cur + 1
     }
     if (b & 192) == 192 {
-      if cur + 1 >= n {
+      if (n - cur) < 2 {
         return -1
       }
       var ptrOff i64 = ((b & 63) << 8) | pkt[cur + 1]
-      if ptrOff >= n {
+      if ptrOff < 0 || ptrOff >= n {
         return -1
       }
       if endOff < 0 {
@@ -1584,15 +1609,17 @@ func skipDNSName(pkt bytes, off i64) i64 {
     } else if b > 63 {
       return -1
     } else {
-      cur = (cur + 1) + b
-      if cur > n {
+      if b > (n - cur) - 1 {
         return -1
       }
+      cur = (cur + 1) + b
     }
   }
   return -1
 }
 
+// @requires 0 <= off && off <= len(pkt) - 2
+// @ensures 0 <= result && result <= 65535
 func u16BE(pkt bytes, off i64) i64 {
   return (pkt[off] << 8) | pkt[off + 1]
 }
@@ -1619,25 +1646,27 @@ func parseDNSResp(pkt bytes, txid i64) (i64, i64) {
   }
   var pos i64 = 12
   var qi i64 = 0
+  // @invariant 0 <= qi && qi <= qd && 12 <= pos && pos <= n
   while qi < qd {
     pos = skipDNSName(pkt, pos)
-    if pos < 0 || pos + 4 > n {
+    if pos < 0 || (n - pos) < 4 {
       return 0, E_IO
     }
     pos = pos + 4
     qi = qi + 1
   }
   var ai i64 = 0
+  // @invariant 0 <= ai && ai <= an && 12 <= pos && pos <= n
   while ai < an {
     pos = skipDNSName(pkt, pos)
-    if pos < 0 || pos + 10 > n {
+    if pos < 0 || (n - pos) < 10 {
       return 0, E_IO
     }
     var rtype i64 = u16BE(pkt, pos)
     var rclass i64 = u16BE(pkt, pos + 2)
     var rdlen i64 = u16BE(pkt, pos + 8)
     pos = pos + 10
-    if pos + rdlen > n {
+    if rdlen > (n - pos) {
       return 0, E_IO
     }
     if rtype == 1 && rclass == 1 && rdlen == 4 {

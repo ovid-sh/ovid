@@ -5,10 +5,12 @@ import ovid/mem
 import ovid/tls
 
 // findHeadEnd returns the byte index right after "\r\n\r\n", or -1.
+// @ensures result == -1 || (4 <= result && result <= len(b))
 func findHeadEnd(b bytes) i64 {
   var n i64 = len(b)
   var i i64 = 0
-  while i + 3 < n {
+  // @invariant 0 <= i && i <= n
+  while (n - i) > 3 {
     if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
       return i + 4
     }
