@@ -2,6 +2,7 @@ package pkgserver
 
 import ovid/io
 import ovid/http
+import ovid/tls
 import ovid/mem
 
 func parsePort(s bytes) i64 {
@@ -102,18 +103,28 @@ func handle(io *ovid/io.Cap, root bytes, req *ovid/http.Request, res *ovid/http.
 }
 
 func main(io *ovid/io.Cap) i64 {
-  if ovid/io.Argc(io) < 2 {
-    ovid/io.Eprint(io, "usage: pkgserver <root-dir> [port]\n")
+  var argc i64 = ovid/io.Argc(io)
+  if argc < 2 || argc == 4 || argc > 5 {
+    ovid/io.Eprint(io, "usage: pkgserver <root-dir> [port] | pkgserver <root-dir> <port> <cert.pem> <key.pem>\n")
     return 64
   }
   var root bytes = ovid/io.Arg(io, 1)
   var port i64 = 8080
-  if ovid/io.Argc(io) >= 3 {
+  if argc >= 3 {
     port = parsePort(ovid/io.Arg(io, 2))
     if port < 0 {
       ovid/io.Eprint(io, "pkgserver: invalid port\n")
       return 64
     }
+  }
+  var tlsCfg *ovid/tls.ServerConfig = 0 as *ovid/tls.ServerConfig
+  if argc == 5 {
+    tlsCfg = ovid/tls.NewServerConfig(io)
+    if ovid/tls.SetServerCertFiles(io, tlsCfg, ovid/io.Arg(io, 3), ovid/io.Arg(io, 4)) != 0 {
+      ovid/io.Eprint(io, "pkgserver: failed to load TLS cert/key\n")
+      return 1
+    }
+    ovid/tls.SetServerALPN(io, tlsCfg, "http/1.1")
   }
   var l *ovid/io.Listener, le i64 = ovid/io.ListenTCP4(io, ovid/io.IPv4(127, 0, 0, 1), port, 64)
   if le != 0 {
@@ -121,9 +132,13 @@ func main(io *ovid/io.Cap) i64 {
     return 1
   }
   var bound i64 = ovid/io.ListenerPort(l)
-  var lb *ovid/mem.Buf = ovid/mem.New(io, 48)
+  var lb *ovid/mem.Buf = ovid/mem.New(io, 64)
   var d i64 = ovid/io.Alloc(io, 32)
-  ovid/mem.WBytes(io, lb, "LISTENING 127.0.0.1:")
+  if tlsCfg != 0 as *ovid/tls.ServerConfig {
+    ovid/mem.WBytes(io, lb, "LISTENING https://127.0.0.1:")
+  } else {
+    ovid/mem.WBytes(io, lb, "LISTENING 127.0.0.1:")
+  }
   ovid/mem.WBytes(io, lb, bytes(d, ovid/mem.FormatI64(d, bound)))
   ovid/mem.WBytes(io, lb, "\n")
   ovid/io.Print(io, ovid/mem.Bytes(lb))
@@ -132,17 +147,36 @@ func main(io *ovid/io.Cap) i64 {
   while true {
     var conn *ovid/io.Conn, ce i64 = ovid/io.AcceptTCP4(io, l, 30000)
     if ce == 0 {
-      var req *ovid/http.Request = ovid/http.ReadConn(io, conn, 5000)
-      if req != 0 as *ovid/http.Request {
-        var res *ovid/http.Response = ovid/http.NewResponse(io)
-        ovid/http.SetHeader(io, res, "Connection", "close")
-        var rc i64 = 0
-        if ovid/http.Err(req) == 0 {
-          rc = handle(io, root, req, res)
+      if tlsCfg != 0 as *ovid/tls.ServerConfig {
+        var tc *ovid/tls.Conn, te i64 = ovid/tls.Accept(io, conn, tlsCfg, 5000)
+        if te == 0 {
+          var req *ovid/http.Request = ovid/http.ReadTLSConn(io, tc, 5000)
+          if req != 0 as *ovid/http.Request {
+            var res *ovid/http.Response = ovid/http.NewResponse(io)
+            ovid/http.SetHeader(io, res, "Connection", "close")
+            var rc i64 = 0
+            if ovid/http.Err(req) == 0 {
+              rc = handle(io, root, req, res)
+            }
+            ovid/http.WriteTLSConn(io, tc, req, res, rc, 5000)
+          }
+          ovid/tls.Close(io, tc)
+        } else {
+          ovid/io.ConnClose(conn)
         }
-        ovid/http.WriteConn(io, conn, req, res, rc, 5000)
+      } else {
+        var req *ovid/http.Request = ovid/http.ReadConn(io, conn, 5000)
+        if req != 0 as *ovid/http.Request {
+          var res *ovid/http.Response = ovid/http.NewResponse(io)
+          ovid/http.SetHeader(io, res, "Connection", "close")
+          var rc i64 = 0
+          if ovid/http.Err(req) == 0 {
+            rc = handle(io, root, req, res)
+          }
+          ovid/http.WriteConn(io, conn, req, res, rc, 5000)
+        }
+        ovid/io.ConnClose(conn)
       }
-      ovid/io.ConnClose(conn)
     }
     ovid/io.ResetHeap(io, m)
   }

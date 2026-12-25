@@ -36,7 +36,7 @@ itself, a host that reads requests from stdin one after another
 (Content-Length framed), writes each response to stdout, and resets the heap
 between them.
 
-The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), `ovid/crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305, X25519, ECDSA P-256, RSA verify, X.509 PEM/DER chain verification), `ovid/tls` (RFC 8446 TLS 1.3 client), and `ovid/http` (an HTTP handler's request and response, stdio/TCP hosts, and an HTTP/1.1 + HTTPS client) ship with
+The package path is the directory path. `ovid/io`, `ovid/mem`, `ovid/test` (`Eq`, `True`: a failing check prints got/want), `ovid/crypto` (SHA-256, SHA-512, HMAC-SHA256, HKDF-SHA256, ChaCha20-Poly1305, AES-128-GCM, X25519, Ed25519, ECDSA P-256, RSA verify, X.509 PEM/DER chain verification), `ovid/tls` (RFC 8446 TLS 1.3 client and server), and `ovid/http` (an HTTP handler's request and response, stdio/TCP/TLS hosts, and an HTTP/1.1 + HTTPS client) ship with
 the toolchain (`std/`, embedded in the binary). A module cannot replace them:
 a package of its own with one of those paths is an error (`reserved_path`),
 and `ovid.mod` has no way to name another standard library. Only the shipped
@@ -213,4 +213,4 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-`ovid/tls` and `ovid/http` implement a pure-Ovid RFC 8446 TLS 1.3 client (`TLS_CHACHA20_POLY1305_SHA256`, `X25519`, ECDSA P-256 and RSA-PSS-SHA256 certificates, system roots and `OVID_CA_FILE`), and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS server termination (`ListenTLS`), session resumption/0-RTT, and HTTP/2 remain future work. See `COMMITMENTS.md`.
+`ovid/tls` and `ovid/http` provide a pure-Ovid RFC 8446 TLS 1.3 client and server (`TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, `X25519`, Ed25519, ECDSA P-256, RSA-PSS-SHA256), `examples/pkgserver` serves both `http://` and `https://`, and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS session resumption/0-RTT, HTTP/2, and non-`x86_64` backends remain future work. See `COMMITMENTS.md`.
