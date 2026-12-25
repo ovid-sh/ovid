@@ -15,6 +15,10 @@ const ERR_TLS_CERT i64 = 7
 const ERR_TLS_ALERT i64 = 8
 const ERR_TLS_ROOTS i64 = 9
 
+// Supported TLS 1.3 cipher suites.
+const CIPHER_AES_128_GCM_SHA256 i64 = 0x1301
+const CIPHER_CHACHA20_POLY1305_SHA256 i64 = 0x1303
+
 // Config holds TLS 1.3 client settings (root trust store, optional ALPN).
 type Config struct {
   roots *ovid/crypto.TrustStore
@@ -24,9 +28,15 @@ type Config struct {
 }
 
 type recKeys struct {
+  cipher i64
   key bytes
   iv bytes
   seq i64
+}
+
+type shResult struct {
+  peerPub bytes
+  cipher i64
 }
 
 type hkdfIn struct {
@@ -193,13 +203,19 @@ func hkdfExpandLabel(io *ovid/io.Cap, secret bytes, in *hkdfIn) (bytes, i64) {
   return okm, 0
 }
 
-func deriveTrafficKeys(io *ovid/io.Cap, traffic bytes, emptySlice bytes) (*recKeys, i64) {
-  var k bytes, ke i64 = hkdfExpandLabel(io, traffic, newHKDFIn(io, "key", emptySlice, 32))
+func deriveTrafficKeys(io *ovid/io.Cap, cipher i64, traffic bytes) (*recKeys, i64) {
+  var emptySlice bytes = ovid/io.AllocBytes(io, 0)
+  var klen i64 = 32
+  if cipher == CIPHER_AES_128_GCM_SHA256 {
+    klen = 16
+  }
+  var k bytes, ke i64 = hkdfExpandLabel(io, traffic, newHKDFIn(io, "key", emptySlice, klen))
   var iv bytes, ive i64 = hkdfExpandLabel(io, traffic, newHKDFIn(io, "iv", emptySlice, 12))
   if ke != 0 || ive != 0 {
     return 0 as *recKeys, ERR_TLS_CRYPTO
   }
   var rk *recKeys = ovid/io.Alloc(io, sizeof(recKeys)) as *recKeys
+  rk.cipher = cipher
   rk.key = k
   rk.iv = iv
   rk.seq = 0
@@ -224,13 +240,24 @@ func openRecord(io *ovid/io.Cap, rec bytes, rk *recKeys) (bytes, i64) {
   }
   var hdr bytes = rec[0:5]
   var ct bytes = rec[5:len(rec)]
-  var aead *ovid/crypto.ChaCha20Poly1305, ae i64 = ovid/crypto.NewChaCha20Poly1305(io, rk.key)
-  if ae != 0 {
-    return rec[0:0], ERR_TLS_CRYPTO
-  }
-  aead = ovid/crypto.WithAAD(io, aead, hdr)
   var nonce bytes = recordNonce(io, rk.iv, rk.seq)
-  var pt bytes, oe i64 = ovid/crypto.Open(io, aead, nonce, ct)
+  var pt bytes = ct[0:0]
+  var oe i64 = 0
+  if rk.cipher == CIPHER_AES_128_GCM_SHA256 {
+    var gcm *ovid/crypto.AES128GCM, ae i64 = ovid/crypto.NewAES128GCM(io, rk.key)
+    if ae != 0 {
+      return rec[0:0], ERR_TLS_CRYPTO
+    }
+    gcm = ovid/crypto.GCMWithAAD(io, gcm, hdr)
+    pt, oe = ovid/crypto.GCMOpen(io, gcm, nonce, ct)
+  } else {
+    var aead *ovid/crypto.ChaCha20Poly1305, ae i64 = ovid/crypto.NewChaCha20Poly1305(io, rk.key)
+    if ae != 0 {
+      return rec[0:0], ERR_TLS_CRYPTO
+    }
+    aead = ovid/crypto.WithAAD(io, aead, hdr)
+    pt, oe = ovid/crypto.Open(io, aead, nonce, ct)
+  }
   if oe != 0 {
     return rec[0:0], ERR_TLS_CRYPTO
   }
@@ -259,12 +286,24 @@ func sealRecord(io *ovid/io.Cap, rk *recKeys, innerType i64, data bytes) (bytes,
   store8(ptr(hdr) + 3, (ctLen >> 8) & 255)
   store8(ptr(hdr) + 4, ctLen & 255)
 
-  var aead *ovid/crypto.ChaCha20Poly1305, ae i64 = ovid/crypto.NewChaCha20Poly1305(io, rk.key)
-  if ae != 0 {
-    return data[0:0], ERR_TLS_CRYPTO
+  var nonce bytes = recordNonce(io, rk.iv, rk.seq)
+  var sealed bytes = data[0:0]
+  var se i64 = 0
+  if rk.cipher == CIPHER_AES_128_GCM_SHA256 {
+    var gcm *ovid/crypto.AES128GCM, ae i64 = ovid/crypto.NewAES128GCM(io, rk.key)
+    if ae != 0 {
+      return data[0:0], ERR_TLS_CRYPTO
+    }
+    gcm = ovid/crypto.GCMWithAAD(io, gcm, hdr)
+    sealed, se = ovid/crypto.GCMSeal(io, gcm, nonce, pt)
+  } else {
+    var aead *ovid/crypto.ChaCha20Poly1305, ae i64 = ovid/crypto.NewChaCha20Poly1305(io, rk.key)
+    if ae != 0 {
+      return data[0:0], ERR_TLS_CRYPTO
+    }
+    aead = ovid/crypto.WithAAD(io, aead, hdr)
+    sealed, se = ovid/crypto.Seal(io, aead, nonce, pt)
   }
-  aead = ovid/crypto.WithAAD(io, aead, hdr)
-  var sealed bytes, se i64 = ovid/crypto.Seal(io, aead, recordNonce(io, rk.iv, rk.seq), pt)
   if se != 0 || len(sealed) != ctLen {
     return data[0:0], ERR_TLS_CRYPTO
   }
@@ -347,12 +386,13 @@ func buildClientHello(io *ovid/io.Cap, cfg *Config, ch *chParams) (bytes, i64) {
   wU16(io, exts, 4)
   wU16(io, exts, 2)
   wU16(io, exts, 0x001d)
-  // signature_algorithms (ecdsa_secp256r1_sha256 = 0x0403, rsa_pss_rsae_sha256 = 0x0804).
+  // signature_algorithms (ecdsa_secp256r1_sha256 = 0x0403, rsa_pss_rsae_sha256 = 0x0804, ed25519 = 0x0807).
   wU16(io, exts, 0x000d)
+  wU16(io, exts, 8)
   wU16(io, exts, 6)
-  wU16(io, exts, 4)
   wU16(io, exts, 0x0403)
   wU16(io, exts, 0x0804)
+  wU16(io, exts, 0x0807)
   // supported_versions (TLS 1.3 = 0x0304).
   wU16(io, exts, 0x002b)
   wU16(io, exts, 3)
@@ -385,8 +425,9 @@ func buildClientHello(io *ovid/io.Cap, cfg *Config, ch *chParams) (bytes, i64) {
   ovid/mem.WBytes(io, body, rnd)
   ovid/mem.WByte(io, body, len(ch.sid))
   ovid/mem.WBytes(io, body, ch.sid)
-  wU16(io, body, 2)
-  wU16(io, body, 0x1303)
+  wU16(io, body, 4)
+  wU16(io, body, CIPHER_AES_128_GCM_SHA256)
+  wU16(io, body, CIPHER_CHACHA20_POLY1305_SHA256)
   ovid/mem.WByte(io, body, 1)
   ovid/mem.WByte(io, body, 0)
   wU16(io, body, len(extBytes))
@@ -407,62 +448,66 @@ func isHelloRetryRandom(io *ovid/io.Cap, rnd bytes) bool {
   return ovid/crypto.ConstEq(rnd, h)
 }
 
-func parseServerHello(io *ovid/io.Cap, hs bytes) (bytes, i64) {
+func parseServerHello(io *ovid/io.Cap, hs bytes) (*shResult, i64) {
   if len(hs) < 42 || hs[0] != 2 {
-    return hs[0:0], ERR_TLS_PROTOCOL
+    return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var blen i64 = u24(hs, 1)
   if (4 + blen) != len(hs) {
-    return hs[0:0], ERR_TLS_PROTOCOL
+    return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var b bytes = hs[4:len(hs)]
   if u16(b, 0) != 0x0303 || isHelloRetryRandom(io, b[2:34]) {
-    return hs[0:0], ERR_TLS_VERSION
+    return 0 as *shResult, ERR_TLS_VERSION
   }
   var sidLen i64 = b[34]
   var pos i64 = 35 + sidLen
   if sidLen > 32 || (pos + 5) > len(b) {
-    return hs[0:0], ERR_TLS_PROTOCOL
+    return 0 as *shResult, ERR_TLS_PROTOCOL
   }
-  if u16(b, pos) != 0x1303 || b[pos + 2] != 0 {
-    return hs[0:0], ERR_TLS_PROTOCOL
+  var cipher i64 = u16(b, pos)
+  if (cipher != CIPHER_CHACHA20_POLY1305_SHA256 && cipher != CIPHER_AES_128_GCM_SHA256) || b[pos + 2] != 0 {
+    return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var extLen i64 = u16(b, pos + 3)
   var extStart i64 = pos + 5
   if (extStart + extLen) != len(b) {
-    return hs[0:0], ERR_TLS_PROTOCOL
+    return 0 as *shResult, ERR_TLS_PROTOCOL
   }
   var gotVer bool = false
   var peerPub bytes = hs[0:0]
   var ep i64 = extStart
   while ep < len(b) {
     if (ep + 4) > len(b) {
-      return hs[0:0], ERR_TLS_PROTOCOL
+      return 0 as *shResult, ERR_TLS_PROTOCOL
     }
     var etype i64 = u16(b, ep)
     var elen i64 = u16(b, ep + 2)
     ep = ep + 4
     if (ep + elen) > len(b) {
-      return hs[0:0], ERR_TLS_PROTOCOL
+      return 0 as *shResult, ERR_TLS_PROTOCOL
     }
     var ev bytes = b[ep : ep + elen]
     if etype == 0x002b {
       if len(ev) != 2 || u16(ev, 0) != 0x0304 {
-        return hs[0:0], ERR_TLS_VERSION
+        return 0 as *shResult, ERR_TLS_VERSION
       }
       gotVer = true
     } else if etype == 0x0033 {
       if len(ev) != 36 || u16(ev, 0) != 0x001d || u16(ev, 2) != 32 {
-        return hs[0:0], ERR_TLS_PROTOCOL
+        return 0 as *shResult, ERR_TLS_PROTOCOL
       }
       peerPub = copyBytes(io, ev[4:36])
     }
     ep = ep + elen
   }
   if !gotVer || len(peerPub) != 32 {
-    return hs[0:0], ERR_TLS_VERSION
+    return 0 as *shResult, ERR_TLS_VERSION
   }
-  return peerPub, 0
+  var res *shResult = ovid/io.Alloc(io, sizeof(shResult)) as *shResult
+  res.peerPub = peerPub
+  res.cipher = cipher
+  return res, 0
 }
 
 func parseCertificateList(io *ovid/io.Cap, body bytes) (*ovid/crypto.Cert, i64) {
@@ -544,6 +589,12 @@ func verifyCertVerify(io *ovid/io.Cap, leaf *ovid/crypto.Cert, transcriptHash by
   }
   if scheme == 0x0804 {
     if ovid/crypto.CertVerifyRSAPSSSHA256(io, leaf, msg, sig) {
+      return 0
+    }
+    return ERR_TLS_CERT
+  }
+  if scheme == 0x0807 {
+    if ovid/crypto.CertVerifyEd25519(io, leaf, msg, sig) {
       return 0
     }
     return ERR_TLS_CERT
@@ -697,11 +748,11 @@ func Handshake(io *ovid/io.Cap, rawConn *ovid/io.Conn, cfg *Config, serverName b
       return 0 as *Conn, ERR_TLS_PROTOCOL
     }
   }
-  var peerPub bytes, she i64 = parseServerHello(io, shMsg)
+  var sh *shResult, she i64 = parseServerHello(io, shMsg)
   if she != 0 {
     return 0 as *Conn, she
   }
-  var sharedSecret bytes, sse i64 = ovid/crypto.X25519(io, ecdhPriv, peerPub)
+  var sharedSecret bytes, sse i64 = ovid/crypto.X25519(io, ecdhPriv, sh.peerPub)
   if sse != 0 {
     return 0 as *Conn, ERR_TLS_CRYPTO
   }
@@ -727,8 +778,8 @@ func Handshake(io *ovid/io.Cap, rawConn *ovid/io.Conn, cfg *Config, serverName b
   if chte != 0 || shte != 0 {
     return 0 as *Conn, ERR_TLS_CRYPTO
   }
-  var cHsKeys *recKeys, cke i64 = deriveTrafficKeys(io, cHsTraffic, emptySlice)
-  var sHsKeys *recKeys, ske i64 = deriveTrafficKeys(io, sHsTraffic, emptySlice)
+  var cHsKeys *recKeys, cke i64 = deriveTrafficKeys(io, sh.cipher, cHsTraffic)
+  var sHsKeys *recKeys, ske i64 = deriveTrafficKeys(io, sh.cipher, sHsTraffic)
   if cke != 0 || ske != 0 {
     return 0 as *Conn, ERR_TLS_CRYPTO
   }
@@ -818,8 +869,8 @@ func Handshake(io *ovid/io.Cap, rawConn *ovid/io.Conn, cfg *Config, serverName b
   if cate != 0 || sate != 0 {
     return 0 as *Conn, ERR_TLS_CRYPTO
   }
-  var cApKeys *recKeys, cake i64 = deriveTrafficKeys(io, cApTraffic, emptySlice)
-  var sApKeys *recKeys, sake i64 = deriveTrafficKeys(io, sApTraffic, emptySlice)
+  var cApKeys *recKeys, cake i64 = deriveTrafficKeys(io, sh.cipher, cApTraffic)
+  var sApKeys *recKeys, sake i64 = deriveTrafficKeys(io, sh.cipher, sApTraffic)
   if cake != 0 || sake != 0 {
     return 0 as *Conn, ERR_TLS_CRYPTO
   }

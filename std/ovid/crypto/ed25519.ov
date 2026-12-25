@@ -1,0 +1,588 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+// Ed25519Pub holds a validated 32-byte RFC 8032 Ed25519 public key.
+type Ed25519Pub struct {
+  raw bytes
+}
+
+// Ed25519Priv holds a 32-byte Ed25519 seed and its derived 32-byte public key.
+type Ed25519Priv struct {
+  seed bytes
+  pub bytes
+}
+
+type edCtx struct {
+  d i64
+  d2 i64
+  ii i64
+  bx i64
+  by i64
+}
+
+type edPt struct {
+  x i64
+  y i64
+  z i64
+  t i64
+}
+
+func edGfNew(io *ovid/io.Cap) i64 {
+  return ovid/io.Alloc(io, 128)
+}
+
+func edGfCopy(dst i64, src i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    store64(dst + (i * 8), load64(src + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+func edGfNeg(o i64, a i64) i64 {
+  var z i64 = 0
+  var i i64 = 0
+  while i < 16 {
+    store64(o + (i * 8), z - load64(a + (i * 8)))
+    i = i + 1
+  }
+  return 0
+}
+
+func edGfEq(io *ovid/io.Cap, a i64, b i64) bool {
+  var pb bytes = ovid/io.AllocBytes(io, 32)
+  var qa bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, pb, a)
+  gfPack(io, qa, b)
+  return ConstEq(pb, qa)
+}
+
+func edGfEqZero(io *ovid/io.Cap, a i64) bool {
+  var pb bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, pb, a)
+  var z i64 = 0
+  var i i64 = 0
+  while i < 32 {
+    z = z | pb[i]
+    i = i + 1
+  }
+  return z == 0
+}
+
+// edPow2523 computes out = z^((p - 5) / 8) mod p = z^(2^252 - 3).
+func edPow2523(io *ovid/io.Cap, o i64, z i64) i64 {
+  var c i64 = edGfNew(io)
+  edGfCopy(c, z)
+  var a i64 = 250
+  while a >= 0 {
+    gfSqr(io, c, c)
+    if a != 1 {
+      gfMul(io, c, c, z)
+    }
+    a = a - 1
+  }
+  edGfCopy(o, c)
+  return 0
+}
+
+func edNewCtx(io *ovid/io.Cap) *edCtx {
+  var ctx *edCtx = ovid/io.Alloc(io, sizeof(edCtx)) as *edCtx
+  ctx.d = edGfNew(io)
+  ctx.d2 = edGfNew(io)
+  ctx.ii = edGfNew(io)
+  ctx.bx = edGfNew(io)
+  ctx.by = edGfNew(io)
+
+  // d = -121665 / 121666 mod p
+  var num i64 = edGfNew(io)
+  var den i64 = edGfNew(io)
+  var denInv i64 = edGfNew(io)
+  // 121665 = (1 << 16) + 56129, 121666 = (1 << 16) + 56130
+  store64(num, 56129)
+  store64(num + 8, 1)
+  edGfNeg(num, num)
+  store64(den, 56130)
+  store64(den + 8, 1)
+  gfInv(io, denInv, den)
+  gfMul(io, ctx.d, num, denInv)
+  gfAdd(ctx.d2, ctx.d, ctx.d)
+
+  // I = sqrt(-1) = 2^((p - 1) / 4) = 2^(2^253 - 5) mod p
+  var two i64 = edGfNew(io)
+  store64(two, 2)
+  edGfCopy(ctx.ii, two)
+  var k i64 = 251
+  while k >= 0 {
+    gfSqr(io, ctx.ii, ctx.ii)
+    if k != 2 {
+      gfMul(io, ctx.ii, ctx.ii, two)
+    }
+    k = k - 1
+  }
+
+  // By = 4 / 5 mod p
+  var four i64 = edGfNew(io)
+  var five i64 = edGfNew(io)
+  var fiveInv i64 = edGfNew(io)
+  store64(four, 4)
+  store64(five, 5)
+  gfInv(io, fiveInv, five)
+  gfMul(io, ctx.by, four, fiveInv)
+
+  // Bx = +sqrt((By^2 - 1) / (d*By^2 + 1)) with even LSB
+  var one i64 = edGfNew(io)
+  var by2 i64 = edGfNew(io)
+  var u i64 = edGfNew(io)
+  var v i64 = edGfNew(io)
+  var v3 i64 = edGfNew(io)
+  var v7 i64 = edGfNew(io)
+  var uv7 i64 = edGfNew(io)
+  var cand i64 = edGfNew(io)
+  var chk i64 = edGfNew(io)
+  store64(one, 1)
+  gfSqr(io, by2, ctx.by)
+  gfSub(u, by2, one)
+  gfMul(io, v, ctx.d, by2)
+  gfAdd(v, v, one)
+
+  gfSqr(io, chk, v)
+  gfMul(io, v3, chk, v)
+  gfSqr(io, v7, v3)
+  gfMul(io, v7, v7, v)
+  gfMul(io, uv7, u, v7)
+  edPow2523(io, uv7, uv7)
+  gfMul(io, cand, u, v3)
+  gfMul(io, cand, cand, uv7)
+
+  gfSqr(io, chk, cand)
+  gfMul(io, chk, chk, v)
+  if !edGfEq(io, chk, u) {
+    gfMul(io, cand, cand, ctx.ii)
+  }
+  var packed bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, packed, cand)
+  if (packed[0] & 1) != 0 {
+    edGfNeg(cand, cand)
+  }
+  edGfCopy(ctx.bx, cand)
+  return ctx
+}
+
+func edPtNeutral(io *ovid/io.Cap) *edPt {
+  var p *edPt = ovid/io.Alloc(io, sizeof(edPt)) as *edPt
+  p.x = edGfNew(io)
+  p.y = edGfNew(io)
+  p.z = edGfNew(io)
+  p.t = edGfNew(io)
+  store64(p.y, 1)
+  store64(p.z, 1)
+  return p
+}
+
+func edPtCopy(io *ovid/io.Cap, src *edPt) *edPt {
+  var p *edPt = edPtNeutral(io)
+  edGfCopy(p.x, src.x)
+  edGfCopy(p.y, src.y)
+  edGfCopy(p.z, src.z)
+  edGfCopy(p.t, src.t)
+  return p
+}
+
+func edPtSwap(p *edPt, q *edPt, b i64) i64 {
+  gfSwap(p.x, q.x, b)
+  gfSwap(p.y, q.y, b)
+  gfSwap(p.z, q.z, b)
+  gfSwap(p.t, q.t, b)
+  return 0
+}
+
+func edAdd(io *ovid/io.Cap, ctx *edCtx, p *edPt, q *edPt) *edPt {
+  var a i64 = edGfNew(io)
+  var b i64 = edGfNew(io)
+  var c i64 = edGfNew(io)
+  var d i64 = edGfNew(io)
+  var e i64 = edGfNew(io)
+  var f i64 = edGfNew(io)
+  var g i64 = edGfNew(io)
+  var h i64 = edGfNew(io)
+  var t1 i64 = edGfNew(io)
+  var t2 i64 = edGfNew(io)
+
+  gfSub(t1, p.y, p.x)
+  gfSub(t2, q.y, q.x)
+  gfMul(io, a, t1, t2)
+
+  gfAdd(t1, p.y, p.x)
+  gfAdd(t2, q.y, q.x)
+  gfMul(io, b, t1, t2)
+
+  gfMul(io, t1, p.t, q.t)
+  gfMul(io, c, t1, ctx.d2)
+
+  gfMul(io, d, p.z, q.z)
+  gfAdd(d, d, d)
+
+  gfSub(e, b, a)
+  gfSub(f, d, c)
+  gfAdd(g, d, c)
+  gfAdd(h, b, a)
+
+  var res *edPt = edPtNeutral(io)
+  gfMul(io, res.x, e, f)
+  gfMul(io, res.y, g, h)
+  gfMul(io, res.t, e, h)
+  gfMul(io, res.z, f, g)
+  return res
+}
+
+func edScalarMul(io *ovid/io.Cap, ctx *edCtx, base *edPt, scalarLE32 bytes) *edPt {
+  var r *edPt = edPtNeutral(io)
+  var q *edPt = edPtCopy(io, base)
+  var i i64 = 255
+  while i >= 0 {
+    var bit i64 = (scalarLE32[i >> 3] >> (i & 7)) & 1
+    edPtSwap(r, q, bit)
+    q = edAdd(io, ctx, r, q)
+    r = edAdd(io, ctx, r, r)
+    edPtSwap(r, q, bit)
+    i = i - 1
+  }
+  return r
+}
+
+func edBasePt(io *ovid/io.Cap, ctx *edCtx) *edPt {
+  var g *edPt = edPtNeutral(io)
+  edGfCopy(g.x, ctx.bx)
+  edGfCopy(g.y, ctx.by)
+  gfMul(io, g.t, ctx.bx, ctx.by)
+  return g
+}
+
+func edPack(io *ovid/io.Cap, p *edPt) bytes {
+  var zi i64 = edGfNew(io)
+  var tx i64 = edGfNew(io)
+  var ty i64 = edGfNew(io)
+  gfInv(io, zi, p.z)
+  gfMul(io, tx, p.x, zi)
+  gfMul(io, ty, p.y, zi)
+  var out bytes = ovid/io.AllocBytes(io, 32)
+  var xb bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, out, ty)
+  gfPack(io, xb, tx)
+  store8(ptr(out) + 31, out[31] ^ ((xb[0] & 1) << 7))
+  return out
+}
+
+func edUnpack(io *ovid/io.Cap, ctx *edCtx, p32 bytes) (*edPt, i64) {
+  if len(p32) != 32 {
+    return 0 as *edPt, -1
+  }
+  // Check canonical y < 2^255 - 19 BEFORE reducing mod p.
+  var yBytes bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(yBytes, p32)
+  var sign i64 = (p32[31] >> 7) & 1
+  store8(ptr(yBytes) + 31, p32[31] & 127)
+  var y i64 = edGfNew(io)
+  gfUnpack(y, yBytes)
+  var yCan bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, yCan, y)
+  if !ConstEq(yCan, yBytes) {
+    return 0 as *edPt, -1
+  }
+
+  var one i64 = edGfNew(io)
+  var y2 i64 = edGfNew(io)
+  var u i64 = edGfNew(io)
+  var v i64 = edGfNew(io)
+  var v3 i64 = edGfNew(io)
+  var v7 i64 = edGfNew(io)
+  var uv7 i64 = edGfNew(io)
+  var x i64 = edGfNew(io)
+  var chk i64 = edGfNew(io)
+  var negU i64 = edGfNew(io)
+  store64(one, 1)
+  gfSqr(io, y2, y)
+  gfSub(u, y2, one)
+  gfMul(io, v, ctx.d, y2)
+  gfAdd(v, v, one)
+
+  gfSqr(io, chk, v)
+  gfMul(io, v3, chk, v)
+  gfSqr(io, v7, v3)
+  gfMul(io, v7, v7, v)
+  gfMul(io, uv7, u, v7)
+  edPow2523(io, uv7, uv7)
+  gfMul(io, x, u, v3)
+  gfMul(io, x, x, uv7)
+
+  gfSqr(io, chk, x)
+  gfMul(io, chk, chk, v)
+  if !edGfEq(io, chk, u) {
+    edGfNeg(negU, u)
+    if !edGfEq(io, chk, negU) {
+      return 0 as *edPt, -1
+    }
+    gfMul(io, x, x, ctx.ii)
+  }
+  var xb bytes = ovid/io.AllocBytes(io, 32)
+  gfPack(io, xb, x)
+  var isZ bool = edGfEqZero(io, x)
+  if isZ && sign != 0 {
+    return 0 as *edPt, -1
+  }
+  if (xb[0] & 1) != sign {
+    edGfNeg(x, x)
+  }
+  var res *edPt = edPtNeutral(io)
+  edGfCopy(res.x, x)
+  edGfCopy(res.y, y)
+  gfMul(io, res.t, x, y)
+  return res, 0
+}
+
+func edOrderL(i i64) i64 {
+  if i == 0 {
+    return 0xed
+  }
+  if i == 1 {
+    return 0xd3
+  }
+  if i == 2 {
+    return 0xf5
+  }
+  if i == 3 {
+    return 0x5c
+  }
+  if i == 4 {
+    return 0x1a
+  }
+  if i == 5 {
+    return 0x63
+  }
+  if i == 6 {
+    return 0x12
+  }
+  if i == 7 {
+    return 0x58
+  }
+  if i == 8 {
+    return 0xd6
+  }
+  if i == 9 {
+    return 0x9c
+  }
+  if i == 10 {
+    return 0xf7
+  }
+  if i == 11 {
+    return 0xa2
+  }
+  if i == 12 {
+    return 0xde
+  }
+  if i == 13 {
+    return 0xf9
+  }
+  if i == 14 {
+    return 0xde
+  }
+  if i == 15 {
+    return 0x14
+  }
+  if i == 31 {
+    return 0x10
+  }
+  return 0
+}
+
+func edIsCanonicalScalar(s32 bytes) bool {
+  if len(s32) != 32 {
+    return false
+  }
+  var i i64 = 31
+  while i >= 0 {
+    var lv i64 = edOrderL(i)
+    if s32[i] != lv {
+      return s32[i] < lv
+    }
+    i = i - 1
+  }
+  return false
+}
+
+func edModL(io *ovid/io.Cap, x64 i64) bytes {
+  var i i64 = 63
+  while i >= 32 {
+    var carry i64 = 0
+    var j i64 = i - 32
+    var lim i64 = i - 12
+    var xi i64 = load64(x64 + (i * 8))
+    while j < lim {
+      var xj i64 = (load64(x64 + (j * 8)) + carry) - ((16 * xi) * edOrderL(j - (i - 32)))
+      carry = (xj + 128) >> 8
+      store64(x64 + (j * 8), xj - (carry << 8))
+      j = j + 1
+    }
+    store64(x64 + (j * 8), load64(x64 + (j * 8)) + carry)
+    store64(x64 + (i * 8), 0)
+    i = i - 1
+  }
+  var carry2 i64 = 0
+  var q i64 = load64(x64 + (31 * 8)) >> 4
+  var j i64 = 0
+  while j < 32 {
+    var xj i64 = (load64(x64 + (j * 8)) + carry2) - (q * edOrderL(j))
+    carry2 = xj >> 8
+    store64(x64 + (j * 8), xj & 255)
+    j = j + 1
+  }
+  j = 0
+  while j < 32 {
+    store64(x64 + (j * 8), load64(x64 + (j * 8)) - (carry2 * edOrderL(j)))
+    j = j + 1
+  }
+  var out bytes = ovid/io.AllocBytes(io, 32)
+  i = 0
+  while i < 32 {
+    var xi i64 = load64(x64 + (i * 8))
+    store64(x64 + ((i + 1) * 8), load64(x64 + ((i + 1) * 8)) + (xi >> 8))
+    store8(ptr(out) + i, xi & 255)
+    i = i + 1
+  }
+  return out
+}
+
+func edReduce64(io *ovid/io.Cap, h64 bytes) bytes {
+  var x i64 = ovid/io.Alloc(io, 520)
+  var i i64 = 0
+  while i < 64 {
+    store64(x + (i * 8), h64[i])
+    i = i + 1
+  }
+  return edModL(io, x)
+}
+
+func edClampScalar(io *ovid/io.Cap, d32 bytes) bytes {
+  var a bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.CopyN(ptr(a), ptr(d32), 32)
+  store8(ptr(a), a[0] & 248)
+  store8(ptr(a) + 31, (a[31] & 127) | 64)
+  return a
+}
+
+// ParseEd25519Pub validates and decodes a 32-byte Ed25519 public key.
+func ParseEd25519Pub(io *ovid/io.Cap, raw bytes) (*Ed25519Pub, i64) {
+  if len(raw) != 32 {
+    return 0 as *Ed25519Pub, -1
+  }
+  var ctx *edCtx = edNewCtx(io)
+  var _, ue i64 = edUnpack(io, ctx, raw)
+  if ue != 0 {
+    return 0 as *Ed25519Pub, -1
+  }
+  var cp bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(cp, raw)
+  var pub *Ed25519Pub = ovid/io.Alloc(io, sizeof(Ed25519Pub)) as *Ed25519Pub
+  pub.raw = cp
+  return pub, 0
+}
+
+// NewEd25519Priv derives an Ed25519 keypair from a 32-byte RFC 8032 private seed.
+func NewEd25519Priv(io *ovid/io.Cap, seed bytes) (*Ed25519Priv, i64) {
+  if len(seed) != 32 {
+    return 0 as *Ed25519Priv, -1
+  }
+  var s bytes = ovid/io.AllocBytes(io, 32)
+  ovid/mem.Copy(s, seed)
+  var d bytes = SHA512(io, s)
+  var a bytes = edClampScalar(io, d[0:32])
+  var ctx *edCtx = edNewCtx(io)
+  var pub bytes = edPack(io, edScalarMul(io, ctx, edBasePt(io, ctx), a))
+  var priv *Ed25519Priv = ovid/io.Alloc(io, sizeof(Ed25519Priv)) as *Ed25519Priv
+  priv.seed = s
+  priv.pub = pub
+  return priv, 0
+}
+
+// Ed25519PubBytes returns the 32-byte encoded public key for priv.
+// @requires priv != 0 as *Ed25519Priv
+func Ed25519PubBytes(priv *Ed25519Priv) bytes {
+  return priv.pub
+}
+
+// Ed25519Sign returns the 64-byte deterministic RFC 8032 signature of msg under priv.
+func Ed25519Sign(io *ovid/io.Cap, priv *Ed25519Priv, msg bytes) bytes {
+  var d bytes = SHA512(io, priv.seed)
+  var a bytes = edClampScalar(io, d[0:32])
+  var prefix bytes = d[32:64]
+
+  var rIn bytes = ovid/io.AllocBytes(io, 32 + len(msg))
+  ovid/mem.CopyN(ptr(rIn), ptr(prefix), 32)
+  ovid/mem.CopyN(ptr(rIn) + 32, ptr(msg), len(msg))
+  var r bytes = edReduce64(io, SHA512(io, rIn))
+
+  var ctx *edCtx = edNewCtx(io)
+  var capR bytes = edPack(io, edScalarMul(io, ctx, edBasePt(io, ctx), r))
+
+  var kIn bytes = ovid/io.AllocBytes(io, 64 + len(msg))
+  ovid/mem.CopyN(ptr(kIn), ptr(capR), 32)
+  ovid/mem.CopyN(ptr(kIn) + 32, ptr(priv.pub), 32)
+  ovid/mem.CopyN(ptr(kIn) + 64, ptr(msg), len(msg))
+  var h bytes = edReduce64(io, SHA512(io, kIn))
+
+  // S = (r + h * a) mod L
+  var x i64 = ovid/io.Alloc(io, 520)
+  var i i64 = 0
+  while i < 32 {
+    store64(x + (i * 8), r[i])
+    i = i + 1
+  }
+  i = 0
+  while i < 32 {
+    var hi i64 = h[i]
+    var j i64 = 0
+    while j < 32 {
+      var idx i64 = (i + j) * 8
+      store64(x + idx, load64(x + idx) + (hi * a[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  var capS bytes = edModL(io, x)
+
+  var sig bytes = ovid/io.AllocBytes(io, 64)
+  ovid/mem.CopyN(ptr(sig), ptr(capR), 32)
+  ovid/mem.CopyN(ptr(sig) + 32, ptr(capS), 32)
+  return sig
+}
+
+// Ed25519Verify strictly verifies 64-byte RFC 8032 signature sig over msg under pub.
+func Ed25519Verify(io *ovid/io.Cap, pub *Ed25519Pub, msg bytes, sig bytes) bool {
+  if pub == 0 as *Ed25519Pub || len(sig) != 64 {
+    return false
+  }
+  var rBytes bytes = sig[0:32]
+  var sBytes bytes = sig[32:64]
+  if !edIsCanonicalScalar(sBytes) {
+    return false
+  }
+  var ctx *edCtx = edNewCtx(io)
+  var ptA *edPt, ae i64 = edUnpack(io, ctx, pub.raw)
+  var ptR *edPt, re i64 = edUnpack(io, ctx, rBytes)
+  if ae != 0 || re != 0 {
+    return false
+  }
+  var kIn bytes = ovid/io.AllocBytes(io, 64 + len(msg))
+  ovid/mem.CopyN(ptr(kIn), ptr(rBytes), 32)
+  ovid/mem.CopyN(ptr(kIn) + 32, ptr(pub.raw), 32)
+  ovid/mem.CopyN(ptr(kIn) + 64, ptr(msg), len(msg))
+  var h bytes = edReduce64(io, SHA512(io, kIn))
+
+  var lhs *edPt = edScalarMul(io, ctx, edBasePt(io, ctx), sBytes)
+  var hA *edPt = edScalarMul(io, ctx, ptA, h)
+  var rhs *edPt = edAdd(io, ctx, ptR, hA)
+  return ConstEq(edPack(io, lhs), edPack(io, rhs))
+}

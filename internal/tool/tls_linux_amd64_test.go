@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -267,6 +268,58 @@ func TestTLS13ClientEndToEnd(t *testing.T) {
 				t.Fatalf("GET %s: got %+v", url, r)
 			}
 		}
+	})
+
+	t.Run("ed25519_cert_and_cipher_interop", func(t *testing.T) {
+		now := time.Now()
+		rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+		rootTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "Ed25519 TLS Root"},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		rootDER, _ := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, rootPub, rootPriv)
+		rootCert, _ := x509.ParseCertificate(rootDER)
+
+		leafPub, leafPriv, _ := ed25519.GenerateKey(rand.Reader)
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "localhost"},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		}
+		leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, rootCert, leafPub, rootPriv)
+
+		var gotCS uint16
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotCS = r.TLS.CipherSuite
+			w.Header().Set("X-Ovid-TLS", "ok-ed25519")
+			io.WriteString(w, "ed25519-tls-ok")
+		}))
+		srv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{{
+				Certificate: [][]byte{leafDER},
+				PrivateKey:  leafPriv,
+			}},
+			MinVersion: tls.VersionTLS13,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		r := runTLSClient(t, bin, "", "get", srv.URL+"/", writeCertPEMFile(t, rootDER))
+		if r.Err != 0 || r.Status != 200 || r.Body != "ed25519-tls-ok" || r.Hdr != "ok-ed25519" {
+			t.Fatalf("Ed25519 GET failed: %+v", r)
+		}
+		if gotCS != tls.TLS_AES_128_GCM_SHA256 {
+			t.Fatalf("expected TLS_AES_128_GCM_SHA256 (0x1301), got 0x%04x", gotCS)
+		}
+		t.Logf("negotiated TLS 1.3 cipher suite: %s (0x%04x)", tls.CipherSuiteName(gotCS), gotCS)
 	})
 
 	t.Run("negative_security_checks", func(t *testing.T) {

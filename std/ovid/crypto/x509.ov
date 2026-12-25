@@ -7,11 +7,13 @@ import ovid/mem
 const KEY_UNKNOWN i64 = 0
 const KEY_P256 i64 = 1
 const KEY_RSA i64 = 2
+const KEY_ED25519 i64 = 3
 
 const SIG_UNKNOWN i64 = 0
 const SIG_ECDSA_SHA256 i64 = 1
 const SIG_RSA_SHA256 i64 = 2
 const SIG_RSA_PSS_SHA256 i64 = 3
+const SIG_ED25519 i64 = 4
 
 // SANEntry forms a linked list of DNS names or 4-byte IPv4 addresses on a Cert.
 type SANEntry struct {
@@ -33,6 +35,7 @@ type Cert struct {
   keyType i64
   p256Pub *P256Pub
   rsaPub *RSAPub
+  ed25519Pub *Ed25519Pub
   isCA bool
   hasBasicConstraints bool
   hasMaxPathLen bool
@@ -184,6 +187,9 @@ func parseSigAlgID(io *ovid/io.Cap, alg *asnTLV) i64 {
     if oid.end < len(alg.val) && parsePSSParams(io, alg.val[oid.end:len(alg.val)]) {
       return SIG_RSA_PSS_SHA256
     }
+  }
+  if oid.end == len(alg.val) && ovid/mem.Eq(oid.val, asnOIDBytes(io, "2b6570")) {
+    return SIG_ED25519
   }
   return SIG_UNKNOWN
 }
@@ -363,6 +369,16 @@ func parseSPKI(io *ovid/io.Cap, spki *asnTLV, c *Cert) i64 {
     }
     c.keyType = KEY_RSA
     c.rsaPub = rpub
+    return 0
+  }
+
+  if koid.end == len(alg.val) && ovid/mem.Eq(koid.val, asnOIDBytes(io, "2b6570")) {
+    var epub *Ed25519Pub, epe i64 = ParseEd25519Pub(io, keyBytes)
+    if epe != 0 {
+      return -1
+    }
+    c.keyType = KEY_ED25519
+    c.ed25519Pub = epub
     return 0
   }
   return -1
@@ -639,6 +655,14 @@ func CertVerifyRSAPSSSHA256(io *ovid/io.Cap, c *Cert, msg bytes, sig bytes) bool
   return RSAVerifyPSSSHA256(io, c.rsaPub, msg, sig)
 }
 
+// CertVerifyEd25519 verifies sig over msg under c's Ed25519 public key.
+func CertVerifyEd25519(io *ovid/io.Cap, c *Cert, msg bytes, sig bytes) bool {
+  if c == 0 as *Cert || c.keyType != KEY_ED25519 {
+    return false
+  }
+  return Ed25519Verify(io, c.ed25519Pub, msg, sig)
+}
+
 func b64Val(ch i64) i64 {
   if ch >= 65 && ch <= 90 {
     return ch - 65
@@ -793,6 +817,9 @@ func CertCheckSignatureFrom(io *ovid/io.Cap, child *Cert, parent *Cert) bool {
   }
   if child.sigAlg == SIG_RSA_PSS_SHA256 && parent.keyType == KEY_RSA {
     return RSAVerifyPSSSHA256(io, parent.rsaPub, child.tbs, child.sig)
+  }
+  if child.sigAlg == SIG_ED25519 && parent.keyType == KEY_ED25519 {
+    return Ed25519Verify(io, parent.ed25519Pub, child.tbs, child.sig)
   }
   return false
 }

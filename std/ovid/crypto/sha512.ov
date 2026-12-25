@@ -1,0 +1,157 @@
+package ovid/crypto
+
+import ovid/io
+import ovid/mem
+
+func sha512WordFromHex(p i64, idx i64) i64 {
+  var o i64 = idx * 16
+  var v i64 = 0
+  var i i64 = 0
+  while i < 16 {
+    v = (v << 4) | bnHexVal(load8((p + o) + i))
+    i = i + 1
+  }
+  return v
+}
+
+func sha512Rotr(x i64, n i64) i64 {
+  return ushr(x, n) | (x << (64 - n))
+}
+
+func sha512LoadBE(p i64) i64 {
+  var v i64 = 0
+  var i i64 = 0
+  while i < 8 {
+    v = (v << 8) | load8(p + i)
+    i = i + 1
+  }
+  return v
+}
+
+func sha512StoreBE(p i64, v i64) i64 {
+  var i i64 = 0
+  while i < 8 {
+    store8(p + i, ushr(v, (7 - i) * 8) & 255)
+    i = i + 1
+  }
+  return 0
+}
+
+func sha512InitIV(h i64) i64 {
+  var ivp i64 = strptr("6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179")
+  var i i64 = 0
+  while i < 8 {
+    store64(h + (i * 8), sha512WordFromHex(ivp, i))
+    i = i + 1
+  }
+  return 0
+}
+
+func sha512InitK(k i64) i64 {
+  var k0 i64 = strptr("428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b")
+  var k1 i64 = strptr("a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817")
+  var i i64 = 0
+  while i < 40 {
+    store64(k + (i * 8), sha512WordFromHex(k0, i))
+    store64(k + ((i + 40) * 8), sha512WordFromHex(k1, i))
+    i = i + 1
+  }
+  return 0
+}
+
+func sha512Block(h i64, chunk i64, w i64, k i64) i64 {
+  var i i64 = 0
+  while i < 16 {
+    store64(w + (i * 8), sha512LoadBE(chunk + (i * 8)))
+    i = i + 1
+  }
+  while i < 80 {
+    var v15 i64 = load64(w + ((i - 15) * 8))
+    var v2 i64 = load64(w + ((i - 2) * 8))
+    var s0 i64 = (sha512Rotr(v15, 1) ^ sha512Rotr(v15, 8)) ^ ushr(v15, 7)
+    var s1 i64 = (sha512Rotr(v2, 19) ^ sha512Rotr(v2, 61)) ^ ushr(v2, 6)
+    var wv i64 = wadd(wadd(load64(w + ((i - 16) * 8)), s0), wadd(load64(w + ((i - 7) * 8)), s1))
+    store64(w + (i * 8), wv)
+    i = i + 1
+  }
+  var a i64 = load64(h + 0)
+  var b i64 = load64(h + 8)
+  var c i64 = load64(h + 16)
+  var d i64 = load64(h + 24)
+  var e i64 = load64(h + 32)
+  var f i64 = load64(h + 40)
+  var g i64 = load64(h + 48)
+  var hh i64 = load64(h + 56)
+  i = 0
+  while i < 80 {
+    var big1 i64 = (sha512Rotr(e, 14) ^ sha512Rotr(e, 18)) ^ sha512Rotr(e, 41)
+    var ch i64 = (e & f) ^ ((e ^ -1) & g)
+    var t1 i64 = wadd(wadd(hh, big1), wadd(ch, wadd(load64(k + (i * 8)), load64(w + (i * 8)))))
+    var big0 i64 = (sha512Rotr(a, 28) ^ sha512Rotr(a, 34)) ^ sha512Rotr(a, 39)
+    var maj i64 = ((a & b) ^ (a & c)) ^ (b & c)
+    var t2 i64 = wadd(big0, maj)
+    hh = g
+    g = f
+    f = e
+    e = wadd(d, t1)
+    d = c
+    c = b
+    b = a
+    a = wadd(t1, t2)
+    i = i + 1
+  }
+  store64(h + 0, wadd(load64(h + 0), a))
+  store64(h + 8, wadd(load64(h + 8), b))
+  store64(h + 16, wadd(load64(h + 16), c))
+  store64(h + 24, wadd(load64(h + 24), d))
+  store64(h + 32, wadd(load64(h + 32), e))
+  store64(h + 40, wadd(load64(h + 40), f))
+  store64(h + 48, wadd(load64(h + 48), g))
+  store64(h + 56, wadd(load64(h + 56), hh))
+  return 0
+}
+
+// SHA512 returns the 64-byte FIPS 180-4 SHA-512 digest of data.
+func SHA512(io *ovid/io.Cap, data bytes) bytes {
+  var h i64 = ovid/io.Alloc(io, 64)
+  var w i64 = ovid/io.Alloc(io, 640)
+  var k i64 = ovid/io.Alloc(io, 640)
+  var pad i64 = ovid/io.Alloc(io, 256)
+  sha512InitIV(h)
+  sha512InitK(k)
+
+  var off i64 = 0
+  while (off + 128) <= len(data) {
+    sha512Block(h, ptr(data) + off, w, k)
+    off = off + 128
+  }
+  var tlen i64 = len(data) - off
+  ovid/mem.CopyN(pad, ptr(data) + off, tlen)
+  store8(pad + tlen, 128)
+  tlen = tlen + 1
+  if tlen > 112 {
+    while tlen < 128 {
+      store8(pad + tlen, 0)
+      tlen = tlen + 1
+    }
+    sha512Block(h, pad, w, k)
+    tlen = 0
+  }
+  while tlen < 112 {
+    store8(pad + tlen, 0)
+    tlen = tlen + 1
+  }
+  var bitHi i64 = ushr(len(data), 61)
+  var bitLo i64 = len(data) << 3
+  sha512StoreBE(pad + 112, bitHi)
+  sha512StoreBE(pad + 120, bitLo)
+  sha512Block(h, pad, w, k)
+
+  var out bytes = ovid/io.AllocBytes(io, 64)
+  var oi i64 = 0
+  while oi < 8 {
+    sha512StoreBE(ptr(out) + (oi * 8), load64(h + (oi * 8)))
+    oi = oi + 1
+  }
+  return out
+}
