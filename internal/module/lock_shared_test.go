@@ -1,3 +1,5 @@
+//go:build unix || windows
+
 package module
 
 import (
@@ -8,11 +10,21 @@ import (
 	"time"
 )
 
-func TestWindowsModuleLock(t *testing.T) {
+func TestSharedModuleLock(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ovid.mod")
 	src := []byte("module demo\nentry demo\n")
 	if err := os.WriteFile(path, src, 0644); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, ".ovid-write.lock")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LockWait(dir, 0, nil); err == nil {
+		t.Fatal("ignored existing marker")
+	}
+	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
 	release, err := LockWait(dir, 0, nil)

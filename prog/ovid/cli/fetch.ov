@@ -23,6 +23,19 @@ type FetchLine struct {
   f3 bytes
 }
 
+// Share the Go CLI's exclusive marker even when flock is local to one host.
+func ClaimWriter(io *ovid/io.Cap, lf *ovid/io.File, path bytes) bool {
+  if ovid/io.Flock(io, lf, ovid/io.FLOCK_EX) != 0 {
+    return false
+  }
+  var f *ovid/io.File, e i64 = ovid/io.Open(io, path, (ovid/io.O_WRONLY + ovid/io.O_CREAT) + ovid/io.O_EXCL, 384)
+  if e != 0 {
+    return false
+  }
+  ovid/io.Close(f)
+  return true
+}
+
 func fetchJoin(io *ovid/io.Cap, a bytes, b bytes) bytes {
   var p i64 = Join(io, a, b)
   return bytes(p, ovid/io.CLen(p))
@@ -373,12 +386,12 @@ func CmdFetch(io *ovid/io.Cap) i64 {
   var modPath bytes = fetchJoin(io, cur, "ovid.mod")
   var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
   if le != 0 {
-    return runFetchLocked(io, a, cur, modSrc)
+    return Fail(io, "load", modPath)
   }
-  var fe i64 = ovid/io.Flock(io, lf, ovid/io.FLOCK_EX)
-  if fe != 0 {
+  var marker bytes = fetchJoin(io, cur, ".ovid-write.lock")
+  if !ClaimWriter(io, lf, marker) {
     ovid/io.Close(lf)
-    return Fail(io, "lock", "flock")
+    return Fail(io, "lock", marker)
   }
   var latestMod bytes, rerr i64 = ovid/io.ReadFile(io, modPath)
   var rc i64 = 1
@@ -387,7 +400,8 @@ func CmdFetch(io *ovid/io.Cap) i64 {
   } else {
     rc = runFetchLocked(io, a, cur, latestMod)
   }
-  ovid/io.Flock(io, lf, ovid/io.FLOCK_UN)
+  ovid/io.Unlink(io, marker)
+  // Closing the manifest releases its flock.
   ovid/io.Close(lf)
   return rc
 }
