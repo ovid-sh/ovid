@@ -270,6 +270,8 @@ func goEchoRoundTrip(t *testing.T, addr string, rootCert *x509.Certificate, msg 
 		ServerName: "localhost",
 		NextProtos: []string{"ovid-echo"},
 		MinVersion: tls.VersionTLS13,
+		// The Ovid server expects X25519 in the first ClientHello.
+		CurvePreferences: []tls.CurveID{tls.X25519},
 	})
 	if err != nil {
 		t.Fatalf("tls.Dial %s failed: %v", addr, err)

@@ -160,7 +160,10 @@ func Add10(x i64) i64 {
 	hc := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+			TLSClientConfig: &tls.Config{
+				RootCAs: pool, MinVersion: tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519},
+			},
 		},
 	}
 	for _, tc := range []struct {

@@ -114,6 +114,21 @@ func ParseFetches(root string) ([]FetchSpec, []byte, error) {
 	return specs, modSrc, nil
 }
 
+// Ovid servers require an X25519 share in the first ClientHello,
+// whether their certificate chains to a system root or to a private CA.
+func fetchTransport(roots *x509.CertPool) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
+			tls.CurveP384, tls.CurveP521, tls.X25519, tls.CurveP256,
+		},
+	}
+	return t
+}
+
 // ResolveFetch loads spec from .ovid/cache (when pinned) or fetches it over HTTP,
 // verifying checksums and populating .ovid/cache/<sha256>.ov when not offline.
 func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha string, fromCache bool, err error) {
@@ -126,23 +141,19 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 	if offline {
 		return nil, "", false, fmt.Errorf("fetch %s: not found in offline cache", spec.Pkg)
 	}
-	var transport http.RoundTripper
+	var pool *x509.CertPool
 	if caFile := os.Getenv("OVID_CA_FILE"); caFile != "" {
 		pemData, rerr := os.ReadFile(caFile)
 		if rerr != nil {
 			return nil, "", false, fmt.Errorf("fetch %s: read OVID_CA_FILE %s: %w", spec.Pkg, caFile, rerr)
 		}
-		pool := x509.NewCertPool()
+		pool = x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemData) {
 			return nil, "", false, fmt.Errorf("fetch %s: no certificates in OVID_CA_FILE %s", spec.Pkg, caFile)
 		}
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    pool,
-				MinVersion: tls.VersionTLS12,
-			},
-		}
 	}
+	transport := fetchTransport(pool)
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Timeout:   fetchTimeout,
 		Transport: transport,

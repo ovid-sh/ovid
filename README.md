@@ -14,6 +14,8 @@ Ovid itself (`prog/`, the self-hosted compiler).
 
 ## Quick start
 
+Install the latest stable Go release (minimum 1.27.5) to build the CLI.
+
 ```sh
 go build -o bin/ovid ./cmd/ovid
 bin/ovid init hello && cd hello
@@ -210,6 +212,14 @@ with no timeout, so each connection lives at most `RuntimeMaxSec` (60 s by
 default), and on a port one IP address holds at most 8 of the socket's 64
 connections. Behind a proxy every client is the proxy's address: raise
 `MaxConnectionsPerSource` there (a unix socket path has no such limit).
+
+## HTTPS package servers
+
+The Ovid TLS server requires an X25519 key share in the first ClientHello.
+With Go 1.27.5, clients using the default TLS configuration may omit that
+share. The Go CLI offers X25519 alongside the hybrid key share for all
+HTTPS fetches. It verifies certificates against the system roots by default.
+For a private package server, set `OVID_CA_FILE` to its CA bundle in PEM format.
 
 ## Not yet
 
