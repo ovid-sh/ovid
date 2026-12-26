@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"ovid/internal/hostfs"
 	"ovid/internal/ir"
 	"ovid/internal/module"
 	"ovid/internal/syntax"
@@ -252,7 +253,7 @@ func EditOne(dir string, op EditOp, textFrom string, o EditOpts, w io.Writer) in
 }
 
 func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, o.DryRun, w)
 	if unlock == nil {
 		return code
 	}
@@ -403,8 +404,7 @@ func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte)
 
 // writeFailure is the receipt of a write that failed after the plan was
 // checked: the write is not all-or-nothing, so it says which of paths
-// (sorted) were renamed into place (done) and which were not: those keep
-// their old text, or are still absent if the edit would create them.
+// (sorted) were renamed into place (done) and which were not.
 func writeFailure(m *module.Module, paths, done []string, err error) map[string]any {
 	renamed := map[string]bool{}
 	written := []string{}
@@ -412,14 +412,20 @@ func writeFailure(m *module.Module, paths, done []string, err error) map[string]
 		renamed[abs] = true
 		written = append(written, rel(m, abs))
 	}
+	recovery, _ := errors.AsType[*hostfs.RecoveryError](err)
 	unwritten := []string{}
 	for _, abs := range paths {
-		if !renamed[abs] {
+		if !renamed[abs] && (recovery == nil || recovery.Target != abs) {
 			unwritten = append(unwritten, rel(m, abs))
 		}
 	}
-	return map[string]any{"ok": false, "error": "write", "message": err.Error(), "written_files": written, "unwritten_files": unwritten,
+	result := map[string]any{"ok": false, "error": "write", "message": err.Error(), "written_files": written, "unwritten_files": unwritten,
 		"hint": "written_files have the new text; unwritten_files were not replaced (an existing file keeps its old text, a new one is still absent); read the module again (its revision, outline, show) before planning anything: replaying the edit could apply it twice"}
+	if recovery != nil && !recovery.Published {
+		result["recovery_file"] = rel(m, recovery.Target)
+		result["hint"] = "inspect the destination, backup and staging paths in the message before retrying"
+	}
+	return result
 }
 
 // planSplices applies splices to m's sources in memory, reparses, and
