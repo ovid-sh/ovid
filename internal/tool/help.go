@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -692,6 +693,9 @@ func docComment(src []byte, off int) string {
 
 // Init creates a module with an entry package, a main, and a test.
 func Init(dir, name string, w io.Writer) int {
+	if runtime.GOOS == "wasip1" {
+		return fail(w, "init", "WASI cannot guarantee source file permissions", "")
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return fail(w, "init", err.Error(), "")

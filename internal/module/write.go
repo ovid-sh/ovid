@@ -3,7 +3,10 @@ package module
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+
+	"ovid/internal/hostfs"
 )
 
 // WriteFiles replaces or creates several files as close to all-or-nothing
@@ -19,6 +22,9 @@ import (
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
+	if runtime.GOOS == "wasip1" {
+		return nil, os.ErrPermission
+	}
 	var paths []string
 	for p := range files {
 		paths = append(paths, p)
@@ -60,7 +66,7 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 // renameFile and syncDirOf are WriteFiles's steps that can fail after a
 // file has changed; tests replace them to fail on purpose.
 var (
-	renameFile = os.Rename
+	renameFile = hostfs.Rename
 	syncDirOf  = syncDir
 )
 
@@ -70,6 +76,25 @@ var (
 // file that can be made again, like a build's output, where WriteFiles is
 // for source. Mode 0 means what it does to WriteFiles.
 func ReplaceFile(p string, src []byte, mode os.FileMode) error {
+	if runtime.GOOS == "wasip1" {
+		// Preview 1 has no chmod. Only allow new, public build artifacts,
+		// never source replacement or a supposedly private temp file.
+		if mode != 0755 {
+			return os.ErrPermission
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(src)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
@@ -114,6 +139,9 @@ func writeTemp(p string, src []byte, mode os.FileMode, sync bool) (string, error
 }
 
 func syncDir(d string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	} // hostfs.Rename uses MOVEFILE_WRITE_THROUGH.
 	f, err := os.Open(d)
 	if err != nil {
 		return err

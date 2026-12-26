@@ -142,3 +142,69 @@ func TestDirectoryRecords(t *testing.T) {
 		t.Fatalf("EOF: %d", n)
 	}
 }
+
+func TestHostModeRoundTrip(t *testing.T) {
+	for mode := int64(0); mode <= 07777; mode++ {
+		if got := statMode(hostMode(mode)) & 07777; got != mode {
+			t.Fatalf("%#o became %#o", mode, got)
+		}
+	}
+}
+
+func TestUnsupportedOpenAndFileOnlyUnlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fd := openFile(path, 1|512|131072, 0); fd >= 0 {
+		t.Fatal("unsupported O_NOFOLLOW accepted")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "original" {
+		t.Fatalf("target changed: %q (%v)", b, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	initImage(path+"\x00", nil, nil)
+	if r := syscall(87, roBase, 0, 0, 0, 0, 0); r >= 0 {
+		t.Fatal("unlinked directory")
+	}
+	if st, err := os.Stat(path); err != nil || !st.IsDir() {
+		t.Fatal("missing directory")
+	}
+}
+
+func TestDirectoryBatchSurvivesRemoval(t *testing.T) {
+	initImage("", nil, nil)
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fd := openFile(dir, 65536, 0)
+	if fd < 0 {
+		t.Fatalf("open: %d", fd)
+	}
+	defer syscall(3, fd, 0, 0, 0, 0, 0)
+	p := load64(capBase + 16)
+	if n := getdents(fd, p, 24); n != 24 {
+		t.Fatalf("read first record: %d", n)
+	}
+	if len(files[fd].pending) < 2 {
+		t.Fatal("missing buffered entries")
+	}
+	if err := os.Remove(filepath.Join(dir, files[fd].pending[0].name)); err != nil {
+		t.Fatal(err)
+	}
+	if n := getdents(fd, p, 48); n != 48 {
+		t.Fatalf("lost buffered records: %d", n)
+	}
+	if n := getdents(fd, p, 48); n != 0 {
+		t.Fatalf("EOF: %d", n)
+	}
+}

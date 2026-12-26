@@ -1,22 +1,47 @@
-//go:build !windows
+//go:build linux || darwin
 
 package guest
 
 import (
-	"os"
+	"bytes"
+	"encoding/binary"
 	sys "syscall"
+	"unsafe"
 )
 
-func hostErrno(sys.Errno, error) int64 { return 0 }
-
-func entryInode(_ string, entry os.DirEntry) (int64, error) {
-	info, err := entry.Info()
-	if err != nil {
-		return 0, err
+// Use the inode in the directory stream. Looking up each child by name
+// requires search permission and races removal and replacement.
+func (f *descriptor) readBatch() ([]dirRecord, error) {
+	const (
+		ino    = unsafe.Offsetof(sys.Dirent{}.Ino)
+		reclen = unsafe.Offsetof(sys.Dirent{}.Reclen)
+		kind   = unsafe.Offsetof(sys.Dirent{}.Type)
+		name   = unsafe.Offsetof(sys.Dirent{}.Name)
+	)
+	var buf [8192]byte
+	var entries []dirRecord
+	for len(entries) == 0 {
+		n, err := sys.ReadDirent(int(f.Fd()), buf[:])
+		if err != nil || n == 0 {
+			return nil, err
+		}
+		for b := buf[:n]; len(b) > 0; {
+			if len(b) <= int(name) {
+				return nil, sys.EIO
+			}
+			length := int(binary.LittleEndian.Uint16(b[reclen:]))
+			if length <= int(name) || length > len(b) {
+				return nil, sys.EIO
+			}
+			record := b[:length]
+			b = b[length:]
+			id := int64(binary.LittleEndian.Uint64(record[ino:]))
+			text, _, _ := bytes.Cut(record[name:], []byte{0})
+			if id == 0 || string(text) == "." || string(text) == ".." {
+				continue
+			}
+			entries = append(entries, dirRecord{string(text), id, record[kind]})
+		}
 	}
-	st, ok := info.Sys().(*sys.Stat_t)
-	if !ok || st.Ino == 0 {
-		return 0, sys.ENOSYS
-	}
-	return int64(st.Ino), nil
+	return entries, nil
 }

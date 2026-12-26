@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -502,6 +503,9 @@ func Dump(dir, pkg, out string, w io.Writer) int {
 		return ExitOK
 	}
 	// Written in place, not by rename: out may be a device.
+	if runtime.GOOS == "wasip1" {
+		return fail(w, "write", "WASI cannot guarantee dump file permissions", "omit -o to print the dump")
+	}
 	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fail(w, "write", err.Error(), "")

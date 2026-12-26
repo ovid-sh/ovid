@@ -53,7 +53,10 @@ Ovid translates the checked, lowered program to temporary Go source and
 links the Go runtime into the executable. These builds support arguments,
 stdio, heap allocation (up to 1 GiB of guest address space), basic files,
 directory reads, clocks and randomness. WASI file access needs preopened
-directories. Unsupported system calls, including sockets, process creation,
+directories. WASI Preview 1 cannot enforce Unix permission bits, so the
+runtime rejects chmod, file creation modes other than 0666 and directory
+creation modes other than 0777. This includes private temporary files.
+Unsupported system calls, including sockets, process creation,
 file mapping and locking, return ENOSYS (38). Runtime traps use Go panics.
 The syscall receipt, `--verify-elide`, `ovid run`, `ovid test` and the
 self-hosted compiler's output remain specific to Linux x86-64.
@@ -61,7 +64,9 @@ self-hosted compiler's output remain specific to Linux x86-64.
 To cross-compile the **Ovid CLI itself**, run `./scripts/build-tools.sh` from
 the repository root. It writes the four default builds under
 `bin/<os>-<arch>/`. A WASI-hosted CLI can check modules and emit Linux
-x86-64 binaries in a writable preopened directory. Commands that launch
+x86-64 binaries to new paths in a writable preopened directory. It refuses
+to overwrite existing files, initialize or edit modules, pin packages,
+or write dumps to files. Use `ovid dump` on stdout. Commands that launch
 external tools or programs require a host with process support.
 
 ## A module
@@ -257,9 +262,9 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 The Ovid TLS server requires an X25519 key share in the first ClientHello.
 With Go 1.27.5, clients using the default TLS configuration may omit that
-share. For a private package server, set `OVID_CA_FILE` to its CA certificate
-bundle in PEM format. The Go CLI then offers X25519 alongside the hybrid
-key share and verifies the server certificate against that bundle.
+share. The Go CLI offers X25519 alongside the hybrid key share for all
+HTTPS fetches. It verifies certificates against the system roots by default.
+For a private package server, set `OVID_CA_FILE` to its CA bundle in PEM format.
 
 ## Not yet
 

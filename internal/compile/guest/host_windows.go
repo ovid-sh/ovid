@@ -68,3 +68,33 @@ func entryInode(dir string, entry os.DirEntry) (int64, error) {
 	}
 	return ino, nil
 }
+
+func windowsDirLen(p, n int64) int64 {
+	for n > 0 && !os.IsPathSeparator(byte(load8(p+n-1))) {
+		n--
+	}
+	return n
+}
+
+func (f *descriptor) readBatch() ([]dirRecord, error) {
+	for {
+		batch, err := f.ReadDir(128)
+		if len(batch) == 0 {
+			return nil, err
+		}
+		var entries []dirRecord
+		for _, entry := range batch {
+			ino, err := entryInode(f.Name(), entry)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			entries = append(entries, dirRecord{entry.Name(), ino, byte(statMode(entry.Type()) >> 12)})
+		}
+		if len(entries) > 0 {
+			return entries, nil
+		}
+	}
+}

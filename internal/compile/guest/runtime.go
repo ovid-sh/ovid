@@ -10,9 +10,12 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 	sys "syscall"
 	"time"
+
+	"ovid/internal/hostfs"
 )
 
 func word(x int64) int64 { return x }
@@ -199,7 +202,8 @@ func initImage(ro string, args, env []string) {
 type descriptor struct {
 	*os.File
 	appendMode bool
-	pending    []os.DirEntry
+	pending    []dirRecord
+	cookie     uint64
 	offset     int64
 }
 
@@ -317,6 +321,20 @@ func statMode(m os.FileMode) int64 {
 	return mode
 }
 
+func hostMode(mode int64) os.FileMode {
+	m := os.FileMode(mode & 0777)
+	if mode&04000 != 0 {
+		m |= os.ModeSetuid
+	}
+	if mode&02000 != 0 {
+		m |= os.ModeSetgid
+	}
+	if mode&01000 != 0 {
+		m |= os.ModeSticky
+	}
+	return m
+}
+
 func openFile(path string, flags, mode int64) int64 {
 	const (
 		create     = 64
@@ -324,7 +342,17 @@ func openFile(path string, flags, mode int64) int64 {
 		trunc      = 512
 		appendFlag = 1024
 		directory  = 65536
+		cloexec    = 524288 // Go opens descriptors close-on-exec.
+		supported  = 3 | create | excl | trunc | appendFlag | directory | cloexec
 	)
+	if flags&^supported != 0 || flags&3 == 3 {
+		return -22
+	}
+	// WASI has no mode argument for path_open and no chmod. Do not
+	// create a private file with host-selected permissions.
+	if runtime.GOOS == "wasip1" && flags&create != 0 && mode&07777 != 0666 {
+		return -38
+	}
 	// Never pass destructive flags to the host before checking the type.
 	if flags&directory != 0 && flags&(create|trunc) != 0 {
 		return -22
@@ -342,7 +370,7 @@ func openFile(path string, flags, mode int64) int64 {
 	if flags&appendFlag != 0 {
 		host |= os.O_APPEND
 	}
-	opened, err := os.OpenFile(path, host, os.FileMode(mode))
+	opened, err := os.OpenFile(path, host, hostMode(mode))
 	if err != nil {
 		return status(err)
 	}
@@ -456,19 +484,15 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 		}
 		return status(file.Truncate(b))
 	case 82:
-		return status(os.Rename(cstr(a), cstr(b)))
+		return status(hostfs.Rename(cstr(a), cstr(b)))
 	case 87:
-		path := cstr(a)
-		info, err := os.Lstat(path)
-		if err != nil {
-			return status(err)
-		}
-		if info.IsDir() {
-			return -21
-		}
-		return status(os.Remove(path))
+		// os.Remove can retry as rmdir, even if the name was replaced.
+		return status(sys.Unlink(cstr(a)))
 	case 91:
-		return status(file.Chmod(os.FileMode(b)))
+		if runtime.GOOS == "wasip1" {
+			return -38
+		}
+		return status(file.Chmod(hostMode(b)))
 	case 217:
 		return getdents(a, b, c)
 	case 228:
@@ -488,17 +512,26 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 		}
 		return int64(count)
 	case 258:
-		return status(os.Mkdir(cstr(b), os.FileMode(c)))
+		if runtime.GOOS == "wasip1" && c&07777 != 0777 {
+			return -38
+		}
+		return status(os.Mkdir(cstr(b), hostMode(c)))
 	}
 	return -38 // ENOSYS
 }
 
-// Getdents uses packed linux_dirent64 records even on other hosts.
-// Keep the unread tail of a batch for the next call on this descriptor.
+type dirRecord struct {
+	name string
+	ino  int64
+	kind byte
+}
+
+// Getdents emits whole linux_dirent64 records. Keep an unconsumed
+// record for the next call when the caller's buffer fills up.
 func getdents(fd, p, size int64) int64 {
 	file := files[fd]
 	if len(file.pending) == 0 {
-		entries, err := file.ReadDir(128)
+		entries, err := file.readBatch()
 		if len(entries) == 0 {
 			return status(err)
 		}
@@ -507,27 +540,18 @@ func getdents(fd, p, size int64) int64 {
 	var used int64
 	for len(file.pending) > 0 {
 		entry := file.pending[0]
-		name := entry.Name()
-		n := (int64(len(name)) + 20 + 7) &^ 7
+		n := (int64(len(entry.name)) + 20 + 7) &^ 7
 		if n > size-used {
 			break
 		}
-		ino, err := entryInode(file.Name(), entry)
-		if err != nil {
-			if used > 0 {
-				break
-			}
-			return status(err)
-		}
 		at := p + used
 		clear(write(at)[:n])
-		// d_off is an opaque continuation cookie, increasing across batches.
 		file.offset++
-		store64(at, ino)
+		store64(at, entry.ino)
 		store64(at+8, file.offset)
 		store16(at+16, n)
-		store8(at+18, statMode(entry.Type())>>12)
-		copy(write(at+19), name)
+		store8(at+18, int64(entry.kind))
+		copy(write(at+19), entry.name)
 		used += n
 		file.pending = file.pending[1:]
 	}

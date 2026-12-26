@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ovid/internal/hostfs"
 	"ovid/internal/ir"
 	"ovid/internal/lower"
 )
@@ -40,7 +41,7 @@ var portableRuntime embed.FS
 // CompilePortable uses the Go toolchain as a cross-assembler and linker.
 // Only generated names and quoted data enter the temporary source file.
 func CompilePortable(p *ir.Program, target string) ([]byte, error) {
-	src, err := portableSource(p)
+	src, err := portableSource(p, target)
 	if err != nil {
 		return nil, err
 	}
@@ -52,11 +53,14 @@ func CompilePortable(p *ir.Program, target string) ([]byte, error) {
 	if err = os.CopyFS(dir, portableRuntime); err != nil {
 		return nil, err
 	}
+	if err = os.CopyFS(filepath.Join(dir, "internal", "hostfs"), hostfs.Source); err != nil {
+		return nil, err
+	}
 	if err = os.WriteFile(filepath.Join(dir, "guest", "program.go"), []byte(src), 0600); err != nil {
 		return nil, err
 	}
 	const main = `package main
-import "program/guest"
+import "ovid/guest"
 func main() { guest.Main() }
 `
 	if err = os.WriteFile(filepath.Join(dir, "main.go"), []byte(main), 0600); err != nil {
@@ -64,7 +68,7 @@ func main() { guest.Main() }
 	}
 	// The temporary build runs outside Ovid's module. Give it the same
 	// minimum Go version so an older go on PATH cannot silently build it.
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module program\n\ngo 1.27.5\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module ovid\n\ngo 1.27.5\n"), 0600); err != nil {
 		return nil, err
 	}
 	goos, arch, _ := strings.Cut(target, "/")
@@ -79,10 +83,11 @@ func main() { guest.Main() }
 type portable struct {
 	*cg
 	strings.Builder
-	err error
+	err     error
+	windows bool
 }
 
-func portableSource(p *ir.Program) (string, error) {
+func portableSource(p *ir.Program, target string) (string, error) {
 	p = lower.Clone(p)
 	// Lowering splits bytes into two words but Func has only two result slots.
 	results := map[string]int{}
@@ -105,7 +110,7 @@ func portableSource(p *ir.Program) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	g := &portable{cg: c}
+	g := &portable{cg: c, windows: strings.HasPrefix(target, "windows/")}
 	g.line("package guest")
 	entry := p.Entry + ".main"
 	live := reachable(p, entry)
@@ -126,7 +131,12 @@ func portableSource(p *ir.Program) (string, error) {
 			for k := len(fn.Params); k < len(c.locals); k++ {
 				g.line("var v%d int64; _ = v%d", k, k)
 			}
-			g.stmts(fn.Body)
+			// The native DirLen scans for '/'. Windows paths also use '\'.
+			if g.windows && key == "ovid/io.DirLen" {
+				g.line("return windowsDirLen(v0,v1)")
+			} else {
+				g.stmts(fn.Body)
+			}
 			g.line("panic(\"missing return\")\n}")
 			if g.err != nil {
 				return "", fmt.Errorf("%s: %w", key, g.err)
@@ -210,7 +220,7 @@ func (g *portable) stmts(body []*ir.Node) {
 	}
 }
 
-var infix = map[string]string{"wadd": "+", "wsub": "-", "wmul": "*", "and": "&", "or": "|", "xor": "^", "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">=", "land": "&&", "lor": "||"}
+var infix = map[string]string{"wadd": "+", "wsub": "-", "wmul": "*", "and": "&", "or": "|", "xor": "^", "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
 
 func (g *portable) expr(n *ir.Node) string {
 	if n == nil {
@@ -281,6 +291,12 @@ func (g *portable) expr(n *ir.Node) string {
 			if path == "" {
 				path = g.pkg.Path
 			}
+			// On Windows, WriteFileDurable already flushed the file and
+			// published it with MOVEFILE_WRITE_THROUGH. There is no
+			// directory fsync. Keep explicit user calls to SyncPath intact.
+			if g.windows && g.pkg.Path == "ovid/io" && g.fn.Name == "WriteFileDurable" && n.Func == "SyncPath" {
+				return "word(0)"
+			}
 			name = fmt.Sprintf("f%d", g.funcLabel[path+"."+n.Func])
 		}
 		var args []string
@@ -289,7 +305,13 @@ func (g *portable) expr(n *ir.Node) string {
 		}
 		return name + "(" + strings.Join(args, ",") + ")"
 	case "land", "lor":
-		return fmt.Sprintf("boolean(%s!=0 %s %s!=0)", g.expr(n.Left), infix[n.Op], g.expr(n.Right))
+		// A scalar cast can produce a bool other than 0 or 1. Only the
+		// short-circuit branch produces a canonical boolean in the ELF backend.
+		test, result := "==", 0
+		if n.Op == "lor" {
+			test, result = "!=", 1
+		}
+		return fmt.Sprintf("func() int64 { if %s %s 0 { return %d }; return %s }()", g.expr(n.Left), test, result, g.expr(n.Right))
 	case "eq", "ne", "lt", "le", "gt", "ge":
 		return fmt.Sprintf("boolean(%s %s %s)", g.expr(n.Left), infix[n.Op], g.expr(n.Right))
 	case "and", "or", "xor", "wadd", "wsub", "wmul":
