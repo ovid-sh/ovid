@@ -145,7 +145,7 @@ func TestCorpusRun(t *testing.T) {
 	testCorpusRun(t, "")
 }
 
-// Run with OVID_TEST_WASI=1 and Node 22+ to exercise portable codegen.
+// Run with OVID_TEST_WASI=1 and Node 26+ to exercise portable codegen.
 func TestCorpusWASI(t *testing.T) {
 	if os.Getenv("OVID_TEST_WASI") != "1" {
 		t.Skip("set OVID_TEST_WASI=1 to run the WASI corpus")

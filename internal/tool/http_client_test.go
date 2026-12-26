@@ -130,7 +130,9 @@ func main(io *ovid/io.Cap) i64 {
 	statuses := map[string]string{}
 	collect := func(pkg string) {
 		var b bytes.Buffer
-		_ = Verify(dir, VerifyOpts{Pkg: pkg, IncludeStd: true}, &b)
+		// The IPv4 bit-vector proof can exceed the CLI's two-second
+		// budget on shared runners. Run the solver even on a cache hit.
+		_ = Verify(dir, VerifyOpts{Pkg: pkg, IncludeStd: true, TimeoutMS: 15000, NoCache: true}, &b)
 		for _, ln := range strings.Split(b.String(), "\n") {
 			var r verify.FuncResult
 			if json.Unmarshal([]byte(ln), &r) == nil && r.Fact == "verify" {

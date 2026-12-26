@@ -18,7 +18,7 @@
       };
       testSrc = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions [ ./go.mod ./cmd ./internal ./std ./prog ./tests ];
+        fileset = lib.fileset.unions [ ./go.mod ./cmd ./internal ./std ./prog ./tests ./examples ];
       };
 
       # ovid version reads the commit from the Go VCS stamp, which a build
