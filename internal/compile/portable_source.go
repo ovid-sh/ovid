@@ -11,10 +11,11 @@ import (
 type portable struct {
 	*cg
 	strings.Builder
-	err error
+	err     error
+	windows bool
 }
 
-func portableSource(p *ir.Program) (string, error) {
+func portableSource(p *ir.Program, target string) (string, error) {
 	p = lower.Clone(p)
 	// Lowering splits bytes into two words but Func has only two result slots.
 	results := map[string]int{}
@@ -37,7 +38,7 @@ func portableSource(p *ir.Program) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	g := &portable{cg: c}
+	g := &portable{cg: c, windows: strings.HasPrefix(target, "windows/")}
 	g.line("package guest")
 	entry := p.Entry + ".main"
 	live := reachable(p, entry)
@@ -58,7 +59,12 @@ func portableSource(p *ir.Program) (string, error) {
 			for k := len(fn.Params); k < len(c.locals); k++ {
 				g.line("var v%d int64; _ = v%d", k, k)
 			}
-			g.stmts(fn.Body)
+			// The native DirLen scans for '/'. Windows paths also use '\'.
+			if g.windows && key == "ovid/io.DirLen" {
+				g.line("return windowsDirLen(v0,v1)")
+			} else {
+				g.stmts(fn.Body)
+			}
 			g.line("panic(\"missing return\")\n}")
 			if g.err != nil {
 				return "", fmt.Errorf("%s: %w", key, g.err)
@@ -212,6 +218,12 @@ func (g *portable) expr(n *ir.Node) string {
 			path := n.Pkg
 			if path == "" {
 				path = g.pkg.Path
+			}
+			// On Windows, WriteFileDurable already flushed the file and
+			// published it with MOVEFILE_WRITE_THROUGH. There is no
+			// directory fsync. Keep explicit user calls to SyncPath intact.
+			if g.windows && g.pkg.Path == "ovid/io" && g.fn.Name == "WriteFileDurable" && n.Func == "SyncPath" {
+				return "word(0)"
 			}
 			name = fmt.Sprintf("f%d", g.funcLabel[path+"."+n.Func])
 		}

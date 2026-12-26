@@ -9,7 +9,7 @@ hand or through id-addressed batch edits that are checked before they are
 written.
 
 The default output is a static Linux x86-64 ELF binary with no libc.
-The Go toolchain can also target macOS and Linux ARM64. Ovid is
+The Go toolchain can also target Windows, macOS and Linux ARM64. Ovid is
 written twice: in Go (`cmd/ovid`, the toolchain agents use today) and in
 Ovid itself (`prog/`, the self-hosted compiler).
 
@@ -31,16 +31,18 @@ From a module directory, use the Go version of `ovid` to build an Ovid program.
 
 ```sh
 ovid build --target linux   -o bin/hello-linux
+ovid build --target windows -o bin/hello.exe
 ovid build --target macos   -o bin/hello-mac
 ```
 
 | Target | Default platform | Other supported platform |
 |---|---|---|
 | `linux` | `linux/amd64` | `linux/arm64` |
+| `windows` | `windows/amd64` | `windows/arm64` |
 | `macos` or `darwin` | `darwin/arm64` | `darwin/amd64` (Intel) |
 
 You can pass any platform in the table directly to `--target`. Without `-o`,
-the output is `bin/<module name>`. Use distinct output paths to keep Linux and macOS builds together.
+the output is `bin/<module name>` with `.exe` on Windows targets. Use distinct output paths to keep Linux and macOS builds together.
 
 Each CLI invocation keeps generated source, Go intermediates and the build
 cache in a private directory removed when the build ends.
@@ -50,7 +52,16 @@ Ovid translates the checked, lowered program to temporary Go source and
 links the Go runtime into the executable. These builds support arguments,
 stdio, heap allocation (up to 1 GiB of guest address space), basic files,
 directory reads, clocks and randomness.
-Portable `Fstat` and `FstatAt` use the Linux x86-64 layout.
+On Windows, 0755 directories grant other users read and traverse access,
+and 0700 directories restrict access to the creating user. Both block
+inherited write grants. Windows supports 0666 file creation and exclusive write-only 0600
+creation on volumes with persistent ACLs. Private temporary files grant
+access only to the creating user. Atomic writes keep this restriction
+even for 0644 and 0755 output. Other chmod requests return ENOSYS.
+
+Portable `Fstat` and `FstatAt` use the Linux x86-64 layout. Windows reports host file identity, link count and timestamps, with -1 for
+unavailable Unix owner, group, device-type and block fields. Windows
+streams without file metadata also use -1 for identity and times.
 Unsupported system calls, including sockets, process creation,
 file mapping and locking, return ENOSYS (38). Runtime traps use Go panics.
 The syscall receipt, `--verify-elide`, `ovid run`, `ovid test` and the

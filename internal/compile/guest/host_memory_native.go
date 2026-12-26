@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build !wasip1
 
 package guest
 
