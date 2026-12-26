@@ -170,7 +170,7 @@ func fetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
 	return newFetchTransport(roots, policy)
 }
 
-func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
+func fetchTLSConfig(roots *x509.CertPool, policy fetchPolicy) *tls.Config {
 	// Ovid servers require an initial X25519 share. Go 1.27 prefers
 	// P-384 and P-521 over X25519 regardless of list order, so omit
 	// those groups on the first attempt without a hybrid share.
@@ -184,28 +184,66 @@ func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport
 	if policy == allHybrids {
 		curves = append(curves, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024)
 	}
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, CurvePreferences: curves}
+}
+
+func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	if roots != nil {
 		// OVID_CA_FILE historically bypasses environment proxies.
 		t.Proxy = nil
 	}
-	t.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, CurvePreferences: curves}
+	t.TLSClientConfig = fetchTLSConfig(roots, policy)
 	return t
 }
 
-// With an HTTPS proxy, net/http uses DialTLSContext for the proxy
-// connection and TLSClientConfig for the origin after CONNECT. Let Go
-// negotiate all default groups with the proxy, including P-384/P-521
-// when tlsmlkem=0. The origin still needs an initial X25519 share.
-var classicalProxyPool = sync.OnceValue(func() *http.Transport {
-	t := newFetchTransport(nil, classicalFirst)
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: fetchTimeout},
-		Config:    &tls.Config{MinVersion: tls.VersionTLS12},
+// net/http uses DialTLSContext for the HTTPS proxy and TLSClientConfig
+// for the origin after CONNECT. Keep the two negotiations independent.
+func proxyPool(origin fetchPolicy) func() *http.Transport {
+	return sync.OnceValue(func() *http.Transport {
+		t := newFetchTransport(nil, origin)
+		t.DialTLSContext = dialFetchProxy
+		return t
+	})
+}
+
+var (
+	proxyFirst = proxyPool(classicalFirst)
+	proxyRetry = proxyPool(classicalRetry)
+)
+
+func retryHandshake(ctx context.Context, err error) bool {
+	_, invalid := errors.AsType[*tls.CertificateVerificationError](err)
+	return err != nil && ctx.Err() == nil && !invalid
+}
+
+func dialFetchProxy(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
 	}
-	t.DialTLSContext = dialer.DialContext
-	return t
-})
+	// net/http may detach a pooled dial from its request's deadline.
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	var dialer net.Dialer
+	for policy := classicalFirst; ; policy = classicalRetry {
+		raw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		cfg := fetchTLSConfig(nil, policy)
+		cfg.ServerName = host
+		conn := tls.Client(raw, cfg)
+		err = conn.HandshakeContext(ctx)
+		if err == nil {
+			return conn, nil
+		}
+		raw.Close()
+		if policy == classicalRetry || !retryHandshake(ctx, err) {
+			return nil, err
+		}
+	}
+}
 
 // Fetch with the Ovid-compatible share first. A failed handshake can
 // be retried with all classical groups if no HTTP request was sent.
@@ -215,13 +253,15 @@ func fetchResponse(client *http.Client, req *http.Request, roots *x509.CertPool,
 	}
 	// A plain HTTP target can also have a TLS proxy hop. Custom CAs
 	// always connect directly, regardless of environment settings.
+	viaHTTPSProxy := false
 	if roots == nil {
 		proxy, err := http.ProxyFromEnvironment(req)
 		if err != nil {
 			return nil, err
 		}
 		if proxy != nil && proxy.Scheme == "https" {
-			client.Transport = classicalProxyPool()
+			viaHTTPSProxy = true
+			client.Transport = proxyFirst()
 		}
 	}
 	var failedTLS, connected atomic.Bool
@@ -230,14 +270,15 @@ func fetchResponse(client *http.Client, req *http.Request, roots *x509.CertPool,
 		GotConn:          func(httptrace.GotConnInfo) { connected.Store(true) },
 	}
 	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
-	if err == nil || !failedTLS.Load() || connected.Load() || req.Context().Err() != nil {
-		return resp, err
-	}
-	if _, invalid := errors.AsType[*tls.CertificateVerificationError](err); invalid {
+	if !failedTLS.Load() || connected.Load() || !retryHandshake(req.Context(), err) {
 		return resp, err
 	}
 	// The client belongs to this fetch. Keep the deadline and trust roots.
-	client.Transport = fetchTransport(roots, classicalRetry)
+	if viaHTTPSProxy {
+		client.Transport = proxyRetry()
+	} else {
+		client.Transport = fetchTransport(roots, classicalRetry)
+	}
 	return client.Do(req)
 }
 

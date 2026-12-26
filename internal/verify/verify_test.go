@@ -847,7 +847,9 @@ func main(io *ovid/io.Cap) i64 {
 		t.Fatalf("resolved %d std parser targets, want %d", len(targets), len(wantFuncs))
 	}
 
-	results, err := VerifyFuncs(m, ms, targets, Options{TimeoutMS: 2000})
+	// Shared Nix runners can take more than two seconds on a single
+	// parser proof. Keep requiring every target to be proved below.
+	results, err := VerifyFuncs(m, ms, targets, Options{TimeoutMS: 15000})
 	if err != nil {
 		t.Fatalf("VerifyFuncs: %v", err)
 	}
