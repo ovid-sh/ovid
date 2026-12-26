@@ -267,6 +267,14 @@ those of the shipped `ovid/io`.
 {"ok":true,"output":PATH,"bytes":N,"syscalls":[1,9,60]}
 ```
 
+An explicit `build --target` adds `"target"` with the canonical platform
+(`linux/amd64`, `linux/arm64`,
+`darwin/amd64`, or `darwin/arm64`). Only `linux/amd64`
+reports `syscalls` and supports `--verify-elide`. Other targets link the
+Go runtime, whose system calls are outside the compiler's analysis.
+An unknown target, incompatible verification option or failed Go invocation
+returns `error:"compile"` and exit 1.
+
 When `--verify-elide` is passed (with optional `--verify-timeout MS|D`,
 `--jobs N`, `--no-cache` or `OVID_NO_CACHE=1`, and `--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
 overflow and bounds checks in functions whose bodies are proved without

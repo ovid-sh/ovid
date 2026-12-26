@@ -186,6 +186,7 @@ func compileToOpts(m *module.Module, p *ir.Program, out string, opts compile.Com
 
 // BuildOpts configures `ovid build`.
 type BuildOpts struct {
+	Target        string
 	Out           string
 	VerifyElide   bool
 	VerifyTimeout int // per-VC Z3 timeout in ms (0 = default 2000ms)
@@ -198,9 +199,25 @@ func Build(dir, out string, w io.Writer) int {
 	return BuildWith(dir, BuildOpts{Out: out}, w)
 }
 
-// BuildWith compiles a module with optional passes and writes the ELF binary
+// BuildWith compiles a module with optional passes and writes the executable
 // and JSON build receipt.
 func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
+	var builder compile.PortableBuilder
+	defer builder.Close()
+	return buildWith(dir, opts, w, &builder)
+}
+
+func buildWith(dir string, opts BuildOpts, w io.Writer, builder *compile.PortableBuilder) int {
+	target, suffix, err := compile.Target(opts.Target)
+	if err != nil {
+		return fail(w, "compile", err.Error(), "")
+	}
+	if runtime.GOOS == "wasip1" && target != "linux/amd64" {
+		return fail(w, "compile", "portable targets require a host with private build directories and process support", "")
+	}
+	if target != "linux/amd64" && opts.VerifyElide {
+		return fail(w, "compile", "--verify-elide requires linux/amd64", "")
+	}
 	m, err := loadBuild(dir)
 	if err != nil {
 		return fail(w, "load", err.Error(), "")
@@ -213,9 +230,20 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	}
 	out := opts.Out
 	if out == "" {
-		out = DefaultOut(m)
+		out = DefaultOut(m) + suffix
 	}
 	prog := serveProgram(m.Prog)
+	if target != "linux/amd64" {
+		bin, err := builder.Compile(prog, target)
+		if err == nil {
+			err = module.ReplaceFile(out, bin, 0755)
+		}
+		if err != nil {
+			return fail(w, "compile", err.Error(), "")
+		}
+		emit(w, map[string]any{"ok": true, "output": out, "bytes": len(bin), "target": target})
+		return ExitOK
+	}
 	var cOpts compile.CompileOpts
 	var elideReceipt map[string]any
 	if opts.VerifyElide {
@@ -260,6 +288,9 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	// syscalls: every system call the program can make, so that a sandbox
 	// can allow those and no others.
 	r := map[string]any{"ok": true, "output": out, "bytes": len(o.Bin), "syscalls": o.Syscalls}
+	if opts.Target != "" {
+		r["target"] = target
+	}
 	if o.SyscallsUnknown > 0 {
 		r["syscalls_unknown"] = o.SyscallsUnknown
 	}
