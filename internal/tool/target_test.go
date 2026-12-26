@@ -14,7 +14,16 @@ func TestBuildTargets(t *testing.T) {
 	dir := mkmod(t, demo(`package demo
 import ovid/io
 func main(io *ovid/io.Cap) i64 {
+  var value bytes, e i64 = ovid/io.Getenv(io, "OVID_TARGET_TEST")
+  if e != 0 {
+    return 1
+  }
+  var _, absent i64 = ovid/io.Getenv(io, "OVID_TARGET_MISSING")
+  if absent != ovid/io.E_NOENT {
+    return 2
+  }
   ovid/io.Print(io, ovid/io.Arg(io, 1))
+  ovid/io.Print(io, value)
   return 0
 }
 `))
@@ -46,8 +55,10 @@ func main(io *ovid/io.Cap) i64 {
 				t.Fatalf("wrong binary for %s", tc.platform)
 			}
 			if tc.platform == runtime.GOOS+"/"+runtime.GOARCH {
-				out, err := exec.Command(path, "hello").CombinedOutput()
-				if err != nil || string(out) != "hello" {
+				cmd := exec.Command(path, "hello")
+				cmd.Env = []string{"OVID_TARGET_TEST= world"}
+				out, err := cmd.CombinedOutput()
+				if err != nil || string(out) != "hello world" {
 					t.Fatalf("run: %s (%v)", out, err)
 				}
 			}

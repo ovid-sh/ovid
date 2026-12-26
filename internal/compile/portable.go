@@ -1,7 +1,7 @@
 package compile
 
 import (
-	_ "embed"
+	"embed"
 	"fmt"
 	"os"
 	"os/exec"
@@ -34,8 +34,8 @@ func Target(name string) (string, string, error) {
 	return "", "", fmt.Errorf("unknown target %q (choose linux, windows, macos or wasm)", name)
 }
 
-//go:embed portable_runtime.go
-var portableRuntime string
+//go:embed guest/runtime.go guest/host_*.go
+var portableRuntime embed.FS
 
 // CompilePortable uses the Go toolchain as a cross-assembler and linker.
 // Only generated names and quoted data enter the temporary source file.
@@ -49,7 +49,17 @@ func CompilePortable(p *ir.Program, target string) ([]byte, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	if err = os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+	if err = os.CopyFS(dir, portableRuntime); err != nil {
+		return nil, err
+	}
+	if err = os.WriteFile(filepath.Join(dir, "guest", "program.go"), []byte(src), 0600); err != nil {
+		return nil, err
+	}
+	const main = `package main
+import "program/guest"
+func main() { guest.Main() }
+`
+	if err = os.WriteFile(filepath.Join(dir, "main.go"), []byte(main), 0600); err != nil {
 		return nil, err
 	}
 	// The temporary build runs outside Ovid's module. Give it the same
@@ -96,7 +106,7 @@ func portableSource(p *ir.Program) (string, error) {
 		return "", err
 	}
 	g := &portable{cg: c}
-	g.WriteString(portableRuntime)
+	g.line("package guest")
 	entry := p.Entry + ".main"
 	live := reachable(p, entry)
 	for i := range p.Packages {
@@ -123,7 +133,7 @@ func portableSource(p *ir.Program) (string, error) {
 			}
 		}
 	}
-	g.line("func main(){ start(%q, f%d) }", string(c.ro), c.funcLabel[entry])
+	g.line("func Main(){ start(%q, f%d) }", string(c.ro), c.funcLabel[entry])
 	return g.String(), nil
 }
 
@@ -160,7 +170,13 @@ func (g *portable) stmts(body []*ir.Node) {
 		case "chk":
 			g.line("check(%s,%s)", g.expr(s.Addr), g.expr(s.Val))
 		case "expr":
-			g.line("%s", g.expr(s.Val))
+			// A call statement can discard any number of results. All
+			// other expressions need a blank assignment in Go.
+			if s.Val.Op == "call" {
+				g.line("%s", g.expr(s.Val))
+			} else {
+				g.line("_ = %s", g.expr(s.Val))
+			}
 		case "return":
 			// Evaluate result words from right to left like the native backend.
 			g.line("{")

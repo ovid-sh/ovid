@@ -1,0 +1,70 @@
+package guest
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	sys "syscall"
+)
+
+func hostErrno(code sys.Errno, err error) int64 {
+	switch code {
+	case sys.ERROR_PATH_NOT_FOUND:
+		// Windows uses the same code for a missing path and a file
+		// used as a parent directory. Check the closest existing parent.
+		if pe, ok := errors.AsType[*os.PathError](err); ok {
+			for path := pe.Path; ; {
+				parent := filepath.Dir(path)
+				if parent == path {
+					break
+				}
+				info, statErr := os.Stat(parent)
+				if statErr == nil {
+					if !info.IsDir() {
+						return 20
+					}
+					break
+				}
+				if !os.IsNotExist(statErr) {
+					break
+				}
+				path = parent
+			}
+		}
+		return 2
+	case sys.ERROR_BROKEN_PIPE:
+		return 32
+	case sys.ERROR_DIR_NOT_EMPTY:
+		return 39
+	case 6:
+		return 9 // ERROR_INVALID_HANDLE
+	case 87:
+		return 22 // ERROR_INVALID_PARAMETER
+	case 39, 112:
+		return 28 // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+	case 267:
+		return 20 // ERROR_DIRECTORY
+	}
+	return 0
+}
+
+func entryInode(dir string, entry os.DirEntry) (int64, error) {
+	path, err := sys.UTF16PtrFromString(filepath.Join(dir, entry.Name()))
+	if err != nil {
+		return 0, err
+	}
+	h, err := sys.CreateFile(path, 0, sys.FILE_SHARE_READ|sys.FILE_SHARE_WRITE|sys.FILE_SHARE_DELETE, nil, sys.OPEN_EXISTING, sys.FILE_FLAG_BACKUP_SEMANTICS|sys.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer sys.CloseHandle(h)
+	var info sys.ByHandleFileInformation
+	if err = sys.GetFileInformationByHandle(h, &info); err != nil {
+		return 0, err
+	}
+	ino := int64(info.FileIndexHigh)<<32 | int64(info.FileIndexLow)
+	if ino == 0 {
+		return 0, sys.ENOSYS
+	}
+	return ino, nil
+}
