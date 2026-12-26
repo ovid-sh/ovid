@@ -495,14 +495,20 @@ the rest from what is there, with fresh ids and hashes.
 
 ## Concurrency
 
-Every command that writes takes an exclusive lock on `ovid.mod` (flock, on
-Unix) for the whole read-plan-check-write, so writers are serialized. A
+Commands that edit existing source or pin dependencies hold an exclusive
+module lock for the whole read-plan-check-write. Unix uses flock on
+`ovid.mod`. Windows uses an exclusive handle on `.ovid/write.lock` so the
+lock survives replacement of the manifest. Hosts without locking support
+(including WASI Preview 1) reject these commands before writing. A
 writer that finds the lock held prints one
 `{"fact":"waiting","for":"lock","file":PATH,"timeout_ms":N,"message":TEXT}`
 line and keeps trying for up to 10 s (`OVID_LOCK_TIMEOUT`, a Go duration
 such as `30s`, `500ms`, or `0` for no wait, changes it; a value that does
 not parse is a `usage` error), then fails with `lock_timeout`. Files
-are written to temp files, fsynced, and renamed into place. A write still
+are written to temp files, fsynced, and renamed into place. Windows
+stages source with a user-only ACL and uses `ReplaceFileW` to retain the
+existing file's DACL. New files keep the private ACL and use a write-through
+move. Windows does not provide directory fsync. A write still
 starts from what the command read: an agent that read a node before another
 agent changed it is caught by `expect` (exit 2), not by the lock.
 
