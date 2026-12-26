@@ -467,18 +467,23 @@ func CmdRename(io *ovid/io.Cap) i64 {
   if !IsIdent(to) || IsKeyword(io, to) {
     return Fail(io, "bad_name", "not a usable identifier")
   }
-  var modPath i64 = Join(io, bytes(a.dir, ovid/io.CLen(a.dir)), "ovid.mod")
-  var lf *ovid/io.File, le i64 = ovid/io.Open(io, bytes(modPath, ovid/io.CLen(modPath)), ovid/io.O_RDONLY, 0)
-  if le != 0 {
+  if a.dryRun {
     return DoRename(io, a, to)
   }
-  var fe i64 = ovid/io.Flock(io, lf, ovid/io.FLOCK_EX)
-  if fe != 0 {
+  var dir bytes = bytes(a.dir, ovid/io.CLen(a.dir))
+  var modPath bytes = fetchJoin(io, dir, "ovid.mod")
+  var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
+  if le != 0 {
+    return Fail(io, "load", modPath)
+  }
+  var marker bytes = fetchJoin(io, dir, ".ovid-write.lock")
+  if !ClaimWriter(io, lf, marker) {
     ovid/io.Close(lf)
-    return Fail(io, "lock", "flock")
+    return Fail(io, "lock", marker)
   }
   var rc i64 = DoRename(io, a, to)
-  ovid/io.Flock(io, lf, ovid/io.FLOCK_UN)
+  ovid/io.Unlink(io, marker)
+  // Closing the manifest releases its flock.
   ovid/io.Close(lf)
   return rc
 }

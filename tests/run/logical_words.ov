@@ -1,0 +1,16 @@
+// A cast preserves the word stored in a bool. Only short-circuit results
+// are constants, otherwise the value is the right operand.
+package demo
+import ovid/io
+func main(io *ovid/io.Cap) i64 {
+  if ((false || (2 as bool)) as i64) != 2 {
+    return 1
+  }
+  if ((true && (3 as bool)) as i64) != 3 {
+    return 2
+  }
+  if (((4 as bool) || false) as i64) != 1 {
+    return 3
+  }
+  return 0
+}

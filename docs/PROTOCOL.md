@@ -190,8 +190,9 @@ below. Codes:
 | `usage` | bad flags or arguments (exit 64) | |
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
-| `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the locked `ovid.mod`), `waited_ms` |
-| `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (the files not replaced: one that existed keeps its old text, one the edit would create is still absent) |
+| `unsupported_host` | the module exists but this host cannot lock it for writing | |
+| `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the manifest or shared lock file), `waited_ms` |
+| `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
 | `check` | an edit would add check errors (or leave any, with `--require-clean`); nothing was written | `errors`, `errors_before`; the new diagnostics precede it |
 | `stale` | exit 2. An `expect` hash no longer matches, or the module `revision` moved, or a file changed on disk while the edit ran (or one it would create appeared) | `id`, `hash`, `text` (the current source), `decl`, `decl_hash`; `revision` for a revision guard; `id`, `copies` (as for `ambiguous_id`) when no copy of a duplicated id has the hash |
@@ -266,6 +267,14 @@ those of the shipped `ovid/io`.
 ```json
 {"ok":true,"output":PATH,"bytes":N,"syscalls":[1,9,60]}
 ```
+
+An explicit `build --target` adds `"target"` with the canonical platform
+(`linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`,
+`darwin/amd64`, `darwin/arm64` or `wasip1/wasm`). Only `linux/amd64`
+reports `syscalls` and supports `--verify-elide`. Other targets link the
+Go runtime, whose system calls are outside the compiler's analysis.
+An unknown target, incompatible verification option or failed Go invocation
+returns `error:"compile"` and exit 1.
 
 When `--verify-elide` is passed (with optional `--verify-timeout MS|D`,
 `--jobs N`, `--no-cache` or `OVID_NO_CACHE=1`, and `--z3 path`), `build` verifies reachable functions via Z3 and omits runtime
@@ -481,6 +490,11 @@ failure can come after some files, or all of them, have their new text:
   one that existed keeps its old text, and one the edit would have created
   (a `move` to a new package, an `append` into a new file) is still
   absent. A rename that failed leaves both lists as far as it got.
+- On Windows, replacement keeps a temporary backup of the original.
+  If restoration fails or the destination state is uncertain, `recovery_file`
+  identifies the affected path outside both lists. Inspect the destination,
+  backup and staging paths in `message` before retrying. If only backup
+  cleanup failed, the destination is already in `written_files`.
 - A directory sync that failed lists every file in `written_files` and
   none in `unwritten_files`: the new text is in place, and the renames may
   not survive a crash of the machine.
@@ -495,14 +509,29 @@ the rest from what is there, with fresh ids and hashes.
 
 ## Concurrency
 
-Every command that writes takes an exclusive lock on `ovid.mod` (flock, on
-Unix) for the whole read-plan-check-write, so writers are serialized. A
+Commands that edit existing source or pin dependencies hold an exclusive
+module lock for the whole read-plan-check-write. Unix and Windows writers exclusively
+create `.ovid-write.lock` in the module root and remove it on release.
+This requires atomic exclusive creation across all clients sharing that
+directory. Unix also takes a flock on `ovid.mod` for older Unix clients.
+Use updated clients on all hosts for cross-platform coordination. If a
+writer crashes, remove a stale marker only after checking that no writer
+is active on **any** host. A timeout never removes another writer's marker.
+The self-hosted CLI fails immediately on marker contention.
+
+Dry runs plan without a lock or writes and can see concurrent changes.
+Hosts without locking support (including WASI Preview 1) report `load` for
+a missing module and `unsupported_host` for a guarded write to a module.
+A Go CLI
 writer that finds the lock held prints one
 `{"fact":"waiting","for":"lock","file":PATH,"timeout_ms":N,"message":TEXT}`
 line and keeps trying for up to 10 s (`OVID_LOCK_TIMEOUT`, a Go duration
 such as `30s`, `500ms`, or `0` for no wait, changes it; a value that does
 not parse is a `usage` error), then fails with `lock_timeout`. Files
-are written to temp files, fsynced, and renamed into place. A write still
+are written to temp files, fsynced, and renamed into place. Windows
+stages source with a user-only ACL and uses `ReplaceFileW` to retain the
+existing file's DACL. New files keep the private ACL and use a write-through
+move. Windows does not provide directory fsync. A write still
 starts from what the command read: an agent that read a node before another
 agent changed it is caught by `expect` (exit 2), not by the lock.
 
@@ -511,7 +540,7 @@ agent changed it is caught by `expect` (exit 2), not by the lock.
 `ovid fetch [dir] [--pin] [--verify] [--offline]` resolves every `fetch`
 directive declared in `ovid.mod` (in source order) into `.ovid/cache/<sha256>.ov`.
 `--pin` and `--verify` cannot be combined (`"error":"usage"`, exit 64).
-Under `--pin`, `ovid fetch` takes the exclusive `ovid.mod` flock before
+Under `--pin`, `ovid fetch` takes the module lock before
 reading and atomically rewrites `ovid.mod` to append `sha256:<hex>` to any
 unpinned entry while preserving comments and line endings; `--verify`
 requires every entry to already have a pin; `--offline` reads strictly from

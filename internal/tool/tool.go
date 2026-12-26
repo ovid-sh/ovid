@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -62,7 +63,10 @@ type checked struct {
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
 // cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, w io.Writer) (unlock func(), code int) {
+func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+	if dryRun {
+		return func() {}, ExitOK
+	}
 	if dir == "" {
 		dir = "."
 	}
@@ -77,10 +81,12 @@ func lockModule(dir string, w io.Writer) (unlock func(), code int) {
 	})
 	var te *module.LockTimeoutError
 	switch {
+	case errors.Is(err, module.ErrLockUnsupported):
+		return nil, fail(w, "unsupported_host", err.Error(), "")
 	case errors.As(err, &te):
 		emit(w, map[string]any{"ok": false, "error": "lock_timeout", "message": te.Error() + "; nothing was written",
 			"file": te.Path, "waited_ms": te.Waited.Milliseconds(),
-			"hint": "run the command again; if no other ovid is running, find the holder of the lock (lsof " + te.Path + "). " +
+			"hint": "retry or check for writers on all hosts before removing a stale .ovid-write.lock. " +
 				module.LockTimeoutEnv + "=30s waits longer"})
 		return nil, ExitFail
 	case err != nil:
@@ -185,6 +191,7 @@ func compileToOpts(m *module.Module, p *ir.Program, out string, opts compile.Com
 
 // BuildOpts configures `ovid build`.
 type BuildOpts struct {
+	Target        string
 	Out           string
 	VerifyElide   bool
 	VerifyTimeout int // per-VC Z3 timeout in ms (0 = default 2000ms)
@@ -197,9 +204,25 @@ func Build(dir, out string, w io.Writer) int {
 	return BuildWith(dir, BuildOpts{Out: out}, w)
 }
 
-// BuildWith compiles a module with optional passes and writes the ELF binary
+// BuildWith compiles a module with optional passes and writes the executable
 // and JSON build receipt.
 func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
+	var builder compile.PortableBuilder
+	defer builder.Close()
+	return buildWith(dir, opts, w, &builder)
+}
+
+func buildWith(dir string, opts BuildOpts, w io.Writer, builder *compile.PortableBuilder) int {
+	target, suffix, err := compile.Target(opts.Target)
+	if err != nil {
+		return fail(w, "compile", err.Error(), "")
+	}
+	if runtime.GOOS == "wasip1" && target != "linux/amd64" {
+		return fail(w, "compile", "portable targets require a host with private build directories and process support", "")
+	}
+	if target != "linux/amd64" && opts.VerifyElide {
+		return fail(w, "compile", "--verify-elide requires linux/amd64", "")
+	}
 	m, err := loadBuild(dir)
 	if err != nil {
 		return fail(w, "load", err.Error(), "")
@@ -212,9 +235,20 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	}
 	out := opts.Out
 	if out == "" {
-		out = DefaultOut(m)
+		out = DefaultOut(m) + suffix
 	}
 	prog := serveProgram(m.Prog)
+	if target != "linux/amd64" {
+		bin, err := builder.Compile(prog, target)
+		if err == nil {
+			err = module.ReplaceFile(out, bin, 0755)
+		}
+		if err != nil {
+			return fail(w, "compile", err.Error(), "")
+		}
+		emit(w, map[string]any{"ok": true, "output": out, "bytes": len(bin), "target": target})
+		return ExitOK
+	}
 	var cOpts compile.CompileOpts
 	var elideReceipt map[string]any
 	if opts.VerifyElide {
@@ -259,6 +293,9 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	// syscalls: every system call the program can make, so that a sandbox
 	// can allow those and no others.
 	r := map[string]any{"ok": true, "output": out, "bytes": len(o.Bin), "syscalls": o.Syscalls}
+	if opts.Target != "" {
+		r["target"] = target
+	}
 	if o.SyscallsUnknown > 0 {
 		r["syscalls_unknown"] = o.SyscallsUnknown
 	}
@@ -480,6 +517,9 @@ func Dump(dir, pkg, out string, w io.Writer) int {
 		return ExitOK
 	}
 	// Written in place, not by rename: out may be a device.
+	if runtime.GOOS == "wasip1" {
+		return fail(w, "write", "WASI cannot guarantee dump file permissions", "omit -o to print the dump")
+	}
 	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fail(w, "write", err.Error(), "")
