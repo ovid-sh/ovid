@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"os"
@@ -191,11 +192,36 @@ func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport
 	return t
 }
 
+// With an HTTPS proxy, net/http uses DialTLSContext for the proxy
+// connection and TLSClientConfig for the origin after CONNECT. Let Go
+// negotiate all default groups with the proxy, including P-384/P-521
+// when tlsmlkem=0. The origin still needs an initial X25519 share.
+var classicalProxyPool = sync.OnceValue(func() *http.Transport {
+	t := newFetchTransport(nil, classicalFirst)
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: fetchTimeout},
+		Config:    &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	t.DialTLSContext = dialer.DialContext
+	return t
+})
+
 // Fetch with the Ovid-compatible share first. A failed handshake can
 // be retried with all classical groups if no HTTP request was sent.
 func fetchResponse(client *http.Client, req *http.Request, roots *x509.CertPool, policy fetchPolicy) (*http.Response, error) {
-	if policy != classicalFirst || req.URL.Scheme != "https" {
+	if policy != classicalFirst {
 		return client.Do(req)
+	}
+	// A plain HTTP target can also have a TLS proxy hop. Custom CAs
+	// always connect directly, regardless of environment settings.
+	if roots == nil {
+		proxy, err := http.ProxyFromEnvironment(req)
+		if err != nil {
+			return nil, err
+		}
+		if proxy != nil && proxy.Scheme == "https" {
+			client.Transport = classicalProxyPool()
+		}
 	}
 	var failedTLS, connected atomic.Bool
 	trace := &httptrace.ClientTrace{
