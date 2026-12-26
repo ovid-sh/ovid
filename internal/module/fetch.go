@@ -140,6 +140,13 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 			TLSClientConfig: &tls.Config{
 				RootCAs:    pool,
 				MinVersion: tls.VersionTLS12,
+				// Ovid package servers need an initial X25519 share. List
+				// Go 1.27's groups explicitly so Go sends it alongside
+				// X25519MLKEM768 when using a private package CA.
+				CurvePreferences: []tls.CurveID{
+					tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
+					tls.CurveP384, tls.CurveP521, tls.X25519, tls.CurveP256,
+				},
 			},
 		}
 	}

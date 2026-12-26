@@ -253,6 +253,14 @@ default), and on a port one IP address holds at most 8 of the socket's 64
 connections. Behind a proxy every client is the proxy's address: raise
 `MaxConnectionsPerSource` there (a unix socket path has no such limit).
 
+## HTTPS package servers
+
+The Ovid TLS server requires an X25519 key share in the first ClientHello.
+With Go 1.27.5, clients using the default TLS configuration may omit that
+share. For a private package server, set `OVID_CA_FILE` to its CA certificate
+bundle in PEM format. The Go CLI then offers X25519 alongside the hybrid
+key share and verifies the server certificate against that bundle.
+
 ## Not yet
 
 `ovid/tls` and `ovid/http` provide a pure-Ovid RFC 8446 TLS 1.3 client and server (`TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, `X25519`, Ed25519, ECDSA P-256, RSA-PSS-SHA256), `examples/pkgserver` serves both `http://` and `https://`, and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS session resumption/0-RTT and HTTP/2 remain future work. See `COMMITMENTS.md`.
