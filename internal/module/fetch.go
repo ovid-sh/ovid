@@ -1,16 +1,22 @@
 package module
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,6 +120,167 @@ func ParseFetches(root string) ([]FetchSpec, []byte, error) {
 	return specs, modSrc, nil
 }
 
+// An explicit CurvePreferences list bypasses Go's default ML-KEM
+// switches. Match GODEBUG's last-setting-wins behavior for both.
+type fetchPolicy int
+
+const (
+	allHybrids fetchPolicy = iota
+	x25519Hybrid
+	classicalFirst
+	classicalRetry
+)
+
+func currentFetchPolicy() fetchPolicy {
+	mlkem, secp := true, true
+	for setting := range strings.SplitSeq(os.Getenv("GODEBUG"), ",") {
+		key, value, ok := strings.Cut(setting, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "tlsmlkem":
+			mlkem = value != "0"
+		case "tlssecpmlkem":
+			secp = value != "0"
+		}
+	}
+	if !mlkem {
+		return classicalFirst
+	}
+	if !secp {
+		return x25519Hybrid
+	}
+	return allHybrids
+}
+
+// System roots share connections only within the same TLS policy.
+var systemFetchPools = [...]func() *http.Transport{
+	allHybrids:     sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, allHybrids) }),
+	x25519Hybrid:   sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, x25519Hybrid) }),
+	classicalFirst: sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, classicalFirst) }),
+	classicalRetry: sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, classicalRetry) }),
+}
+
+func fetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
+	if roots == nil {
+		return systemFetchPools[policy]()
+	}
+	return newFetchTransport(roots, policy)
+}
+
+func fetchTLSConfig(roots *x509.CertPool, policy fetchPolicy) *tls.Config {
+	// Ovid servers require an initial X25519 share. Go 1.27 prefers
+	// P-384 and P-521 over X25519 regardless of list order, so omit
+	// those groups on the first attempt without a hybrid share.
+	curves := []tls.CurveID{tls.X25519, tls.CurveP256}
+	if policy != classicalFirst {
+		curves = append(curves, tls.CurveP384, tls.CurveP521)
+	}
+	if policy == allHybrids || policy == x25519Hybrid {
+		curves = append(curves, tls.X25519MLKEM768)
+	}
+	if policy == allHybrids {
+		curves = append(curves, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024)
+	}
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, CurvePreferences: curves}
+}
+
+func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	if roots != nil {
+		// OVID_CA_FILE historically bypasses environment proxies.
+		t.Proxy = nil
+	}
+	t.TLSClientConfig = fetchTLSConfig(roots, policy)
+	return t
+}
+
+// net/http uses DialTLSContext for the HTTPS proxy and TLSClientConfig
+// for the origin after CONNECT. Keep the two negotiations independent.
+func proxyPool(origin fetchPolicy) func() *http.Transport {
+	return sync.OnceValue(func() *http.Transport {
+		t := newFetchTransport(nil, origin)
+		t.DialTLSContext = dialFetchProxy
+		return t
+	})
+}
+
+var (
+	proxyFirst = proxyPool(classicalFirst)
+	proxyRetry = proxyPool(classicalRetry)
+)
+
+func retryHandshake(ctx context.Context, err error) bool {
+	_, invalid := errors.AsType[*tls.CertificateVerificationError](err)
+	return err != nil && ctx.Err() == nil && !invalid
+}
+
+func dialFetchProxy(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	// net/http may detach a pooled dial from its request's deadline.
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	var dialer net.Dialer
+	for policy := classicalFirst; ; policy = classicalRetry {
+		raw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		cfg := fetchTLSConfig(nil, policy)
+		cfg.ServerName = host
+		conn := tls.Client(raw, cfg)
+		err = conn.HandshakeContext(ctx)
+		if err == nil {
+			return conn, nil
+		}
+		raw.Close()
+		if policy == classicalRetry || !retryHandshake(ctx, err) {
+			return nil, err
+		}
+	}
+}
+
+// Fetch with the Ovid-compatible share first. A failed handshake can
+// be retried with all classical groups if no HTTP request was sent.
+func fetchResponse(client *http.Client, req *http.Request, roots *x509.CertPool, policy fetchPolicy) (*http.Response, error) {
+	if policy != classicalFirst {
+		return client.Do(req)
+	}
+	// A plain HTTP target can also have a TLS proxy hop. Custom CAs
+	// always connect directly, regardless of environment settings.
+	viaHTTPSProxy := false
+	if roots == nil {
+		proxy, err := http.ProxyFromEnvironment(req)
+		if err != nil {
+			return nil, err
+		}
+		if proxy != nil && proxy.Scheme == "https" {
+			viaHTTPSProxy = true
+			client.Transport = proxyFirst()
+		}
+	}
+	var failedTLS, connected atomic.Bool
+	trace := &httptrace.ClientTrace{
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { failedTLS.Store(err != nil) },
+		GotConn:          func(httptrace.GotConnInfo) { connected.Store(true) },
+	}
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	if !failedTLS.Load() || connected.Load() || !retryHandshake(req.Context(), err) {
+		return resp, err
+	}
+	// The client belongs to this fetch. Keep the deadline and trust roots.
+	if viaHTTPSProxy {
+		client.Transport = proxyRetry()
+	} else {
+		client.Transport = fetchTransport(roots, classicalRetry)
+	}
+	return client.Do(req)
+}
+
 // ResolveFetch loads spec from .ovid/cache (when pinned) or fetches it over HTTP,
 // verifying checksums and populating .ovid/cache/<sha256>.ov when not offline.
 func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha string, fromCache bool, err error) {
@@ -126,31 +293,34 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 	if offline {
 		return nil, "", false, fmt.Errorf("fetch %s: not found in offline cache", spec.Pkg)
 	}
-	var transport http.RoundTripper
+	var pool *x509.CertPool
 	if caFile := os.Getenv("OVID_CA_FILE"); caFile != "" {
 		pemData, rerr := os.ReadFile(caFile)
 		if rerr != nil {
 			return nil, "", false, fmt.Errorf("fetch %s: read OVID_CA_FILE %s: %w", spec.Pkg, caFile, rerr)
 		}
-		pool := x509.NewCertPool()
+		pool = x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemData) {
 			return nil, "", false, fmt.Errorf("fetch %s: no certificates in OVID_CA_FILE %s", spec.Pkg, caFile)
 		}
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    pool,
-				MinVersion: tls.VersionTLS12,
-			},
-		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("fetch %s: %w", spec.Pkg, err)
+	}
+	policy := currentFetchPolicy()
 	client := &http.Client{
-		Timeout:   fetchTimeout,
-		Transport: transport,
+		Transport: fetchTransport(pool, policy),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get(spec.URL)
+	if pool != nil {
+		defer client.CloseIdleConnections()
+	}
+	resp, err := fetchResponse(client, req, pool, policy)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("fetch %s (%s): %w", spec.Pkg, spec.URL, err)
 	}
