@@ -269,7 +269,7 @@ those of the shipped `ovid/io`.
 
 An explicit `build --target` adds `"target"` with the canonical platform
 (`linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`,
-`darwin/amd64`, or `darwin/arm64`). Only `linux/amd64`
+`darwin/amd64`, `darwin/arm64` or `wasip1/wasm`). Only `linux/amd64`
 reports `syscalls` and supports `--verify-elide`. Other targets link the
 Go runtime, whose system calls are outside the compiler's analysis.
 An unknown target, incompatible verification option or failed Go invocation

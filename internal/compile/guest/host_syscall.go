@@ -1,4 +1,4 @@
-//go:build linux || darwin || windows
+//go:build linux || darwin || windows || wasip1
 
 package guest
 
@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"ovid/internal/hostfs"
+	"runtime"
 	sys "syscall"
 	"time"
 )
@@ -97,7 +98,12 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 	case 11:
 		return unmapRegion(a, b)
 	case 28:
-		zeroBytes(a, b)
+		if runtime.GOOS == "wasip1" && a >= int64(len(mem)) && a%pageSize == 0 && b%pageSize == 0 && b > 0 && b <= addressLimit && a <= addressLimit-b {
+			checkSpan(a, b)
+			releaseRegion(mapping{base: a, size: b})
+		} else {
+			zeroBytes(a, b)
+		}
 		return 0
 	case 39:
 		return int64(os.Getpid())

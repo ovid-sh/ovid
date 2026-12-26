@@ -31,6 +31,7 @@ func main(io *ovid/io.Cap) i64 {
 		{"linux", "linux/amd64", "", "\x7fELF"},
 		{"windows", "windows/amd64", ".exe", "MZ"},
 		{"macos", "darwin/arm64", "", "\xcf\xfa\xed\xfe"},
+		{"wasm", "wasip1/wasm", ".wasm", "\x00asm\x01\x00\x00\x00"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			// A portable build must not consult the caller's shared cache.
@@ -73,10 +74,47 @@ func main(io *ovid/io.Cap) i64 {
 }
 
 func TestBuildTargetErrors(t *testing.T) {
-	for _, opts := range []BuildOpts{{Target: "unknown"}, {Target: "macos", VerifyElide: true}} {
+	for _, opts := range []BuildOpts{{Target: "unknown"}, {Target: "wasm", VerifyElide: true}} {
 		var b bytes.Buffer
 		if code := BuildWith(t.TempDir(), opts, &b); code != ExitFail || !bytes.Contains(b.Bytes(), []byte(`"error":"compile"`)) {
 			t.Fatal(b.String())
 		}
+	}
+}
+
+func TestWASIMemoryLimit(t *testing.T) {
+	if os.Getenv("OVID_TEST_WASI") != "1" {
+		t.Skip("requires Node 26")
+	}
+	dir := mkmod(t, demo(`package demo
+import ovid/io
+func main(io *ovid/io.Cap) i64 {
+  var i i64 = 0
+  while i < 32 {
+    var p i64 = ovid/io.Alloc(io, 1 << 20)
+    var j i64 = 0
+    while j < (1 << 20) {
+      store8(p + j, 1)
+      j = j + 4096
+    }
+    i = i + 1
+    if i == 10 {
+      ovid/io.Print(io, "grown")
+    }
+  }
+  return 0
+}
+`))
+	var b bytes.Buffer
+	bin := filepath.Join(t.TempDir(), "memory.wasm")
+	if BuildWith(dir, BuildOpts{Target: "wasm", Out: bin}, &b) != 0 {
+		t.Fatal(b.String())
+	}
+	cmd := exec.Command("node", "--no-warnings", "--wasm-max-mem-pages=1024", "testdata/wasi.cjs", dir, bin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 71 || stdout.String() != "grown" || stderr.String() != "out of memory\n" {
+		t.Fatalf("exit %v, stdout %q, stderr %q", err, stdout.String(), stderr.String())
 	}
 }

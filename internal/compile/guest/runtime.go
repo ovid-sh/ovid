@@ -1,4 +1,4 @@
-//go:build linux || darwin || windows
+//go:build linux || darwin || windows || wasip1
 
 // Package guest implements the runtime embedded in portable programs.
 package guest
