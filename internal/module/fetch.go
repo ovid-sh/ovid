@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -115,18 +116,71 @@ func ParseFetches(root string) ([]FetchSpec, []byte, error) {
 	return specs, modSrc, nil
 }
 
-// Ovid servers require an X25519 share in the first ClientHello,
-// whether their certificate chains to a system root or to a private CA.
-func fetchTransport(roots *x509.CertPool) *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.TLSClientConfig = &tls.Config{
-		RootCAs:    roots,
-		MinVersion: tls.VersionTLS12,
-		CurvePreferences: []tls.CurveID{
-			tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
-			tls.CurveP384, tls.CurveP521, tls.X25519, tls.CurveP256,
-		},
+// An explicit CurvePreferences list bypasses Go's default ML-KEM
+// switches. Match GODEBUG's last-setting-wins behavior for both.
+type fetchPolicy int
+
+const (
+	allHybrids fetchPolicy = iota
+	x25519Hybrid
+	classicalOnly
+)
+
+func currentFetchPolicy() fetchPolicy {
+	mlkem, secp := true, true
+	for setting := range strings.SplitSeq(os.Getenv("GODEBUG"), ",") {
+		key, value, ok := strings.Cut(setting, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "tlsmlkem":
+			mlkem = value != "0"
+		case "tlssecpmlkem":
+			secp = value != "0"
+		}
 	}
+	if !mlkem {
+		return classicalOnly
+	}
+	if !secp {
+		return x25519Hybrid
+	}
+	return allHybrids
+}
+
+// System roots share connections only within the same TLS policy.
+var systemFetchPools = [...]func() *http.Transport{
+	allHybrids:    sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, allHybrids) }),
+	x25519Hybrid:  sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, x25519Hybrid) }),
+	classicalOnly: sync.OnceValue(func() *http.Transport { return newFetchTransport(nil, classicalOnly) }),
+}
+
+func fetchTransport(roots *x509.CertPool) *http.Transport {
+	policy := currentFetchPolicy()
+	if roots == nil {
+		return systemFetchPools[policy]()
+	}
+	return newFetchTransport(roots, policy)
+}
+
+func newFetchTransport(roots *x509.CertPool, policy fetchPolicy) *http.Transport {
+	// Ovid servers require an initial X25519 share. Go 1.27 prefers
+	// P-384 and P-521 over X25519 regardless of list order, so only
+	// include them when the hybrid already supplies an X25519 share.
+	curves := []tls.CurveID{tls.X25519, tls.CurveP256}
+	if policy != classicalOnly {
+		curves = append(curves, tls.X25519MLKEM768, tls.CurveP384, tls.CurveP521)
+	}
+	if policy == allHybrids {
+		curves = append(curves, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024)
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	if roots != nil {
+		// OVID_CA_FILE historically bypasses environment proxies.
+		t.Proxy = nil
+	}
+	t.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, CurvePreferences: curves}
 	return t
 }
 
@@ -154,7 +208,9 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 		}
 	}
 	transport := fetchTransport(pool)
-	defer transport.CloseIdleConnections()
+	if pool != nil {
+		defer transport.CloseIdleConnections()
+	}
 	client := &http.Client{
 		Timeout:   fetchTimeout,
 		Transport: transport,
