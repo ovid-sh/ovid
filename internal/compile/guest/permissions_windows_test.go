@@ -20,7 +20,7 @@ func TestPrivateCreation(t *testing.T) {
 	// Inspect the actual ACL before writing any data.
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
 		$ErrorActionPreference = "Stop"
-		$acl = Get-Acl -LiteralPath $env:OVID_TEST_PRIVATE
+		$acl = [System.IO.File]::GetAccessControl($env:OVID_TEST_PRIVATE)
 		$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
 		if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
 		    $rules[0].IdentityReference.Value -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
