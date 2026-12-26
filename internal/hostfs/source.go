@@ -4,5 +4,5 @@ package hostfs
 
 import "embed"
 
-//go:embed rename_*.go
+//go:embed rename_*.go private_*.go
 var Source embed.FS

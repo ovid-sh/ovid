@@ -64,3 +64,27 @@ func TestReadDirectoryWithoutPath(t *testing.T) {
 		t.Fatalf("listing = %v, %v", entries, err)
 	}
 }
+
+func TestSparseMapping(t *testing.T) {
+	if _, ok := allocateRegion(0, poolSize+pageSize); ok {
+		t.Fatal("oversized initial image accepted")
+	}
+	initImage("", nil, nil)
+	before := freeCount
+	p := mapRegion(128 << 20)
+	if p < 0 || load64(p+(128<<20)-8) != 0 || freeCount != before {
+		t.Fatal("sparse read allocated storage")
+	}
+	q := p + pageSize - 3
+	store64(q, 0x12345678)
+	if load64(q) != 0x12345678 || freeCount != before-2 {
+		t.Fatal("cross-page store")
+	}
+	putBytes(q, []byte("hello\x00"))
+	if cstr(q) != "hello" {
+		t.Fatal("cross-page string")
+	}
+	if unmapRegion(p, 128<<20) != 0 || freeCount != before {
+		t.Fatal("pages not released")
+	}
+}

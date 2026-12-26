@@ -66,7 +66,7 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 // renameFile and syncDirOf are WriteFiles's steps that can fail after a
 // file has changed; tests replace them to fail on purpose.
 var (
-	renameFile = hostfs.Rename
+	renameFile = hostfs.Publish
 	syncDirOf  = syncDir
 )
 
@@ -108,7 +108,7 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(t, p); err != nil {
+	if err := hostfs.Publish(t, p); err != nil {
 		os.Remove(t)
 		return err
 	}
@@ -123,7 +123,7 @@ func writeTemp(p string, src []byte, mode os.FileMode, sync bool) (string, error
 			mode = st.Mode().Perm()
 		}
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".*.ovid-tmp")
+	f, err := hostfs.Stage(p)
 	if err != nil {
 		return "", err
 	}
@@ -147,7 +147,7 @@ func writeTemp(p string, src []byte, mode os.FileMode, sync bool) (string, error
 func syncDir(d string) error {
 	if runtime.GOOS == "windows" {
 		return nil
-	} // hostfs.Rename uses MOVEFILE_WRITE_THROUGH.
+	} // Windows does not support directory fsync.
 	f, err := os.Open(d)
 	if err != nil {
 		return err

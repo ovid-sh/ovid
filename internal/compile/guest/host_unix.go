@@ -55,3 +55,9 @@ func (s *fileStat) fillStat(st *sys.Stat_t) {
 func timespec(t sys.Timespec) [2]int64 {
 	return [2]int64{int64(t.Sec), int64(t.Nsec)}
 }
+
+func allocateRegion(_, n int64) ([]byte, bool) {
+	b, err := sys.Mmap(-1, 0, int(n), sys.PROT_READ|sys.PROT_WRITE, sys.MAP_ANON|sys.MAP_PRIVATE)
+	return b, err == nil
+}
+func releaseRegion(m mapping) { _ = sys.Munmap(m.data) }

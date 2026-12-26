@@ -206,6 +206,9 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
 	}
+	if runtime.GOOS == "wasip1" && target != "linux/amd64" {
+		return fail(w, "compile", "portable targets require a host with private build directories and process support", "")
+	}
 	if target != "linux/amd64" && opts.VerifyElide {
 		return fail(w, "compile", "--verify-elide requires linux/amd64", "")
 	}

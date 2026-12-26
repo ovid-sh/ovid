@@ -7,6 +7,8 @@ import (
 	sys "syscall"
 )
 
+const directoryFlag = sys.O_DIRECTORY
+
 func hostErrno(sys.Errno, error) int64 { return 0 }
 
 func hostStat(file *descriptor, path string) (fileStat, error) {

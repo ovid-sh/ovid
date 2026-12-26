@@ -9,6 +9,8 @@ import (
 	"unsafe"
 )
 
+const directoryFlag = 0
+
 func hostErrno(code sys.Errno, err error) int64 {
 	switch code {
 	case sys.ERROR_PATH_NOT_FOUND:
@@ -149,4 +151,28 @@ func hostStat(file *descriptor, path string) (fileStat, error) {
 	}
 	s.atime, s.mtime, s.ctime = split(basic.access), split(basic.write), split(basic.change)
 	return s, nil
+}
+
+// The native virtual memory calls return a status and an output pointer.
+// Keep guest allocations outside the non-recoverable Go heap allocator.
+var ntdll = sys.NewLazyDLL("ntdll.dll")
+var allocateVM = ntdll.NewProc("NtAllocateVirtualMemory")
+var freeVM = ntdll.NewProc("NtFreeVirtualMemory")
+
+func allocateRegion(_, n int64) ([]byte, bool) {
+	var p *byte
+	size := uintptr(n)
+	const reserveCommit = 0x3000
+	const readWrite = 4
+	status, _, _ := allocateVM.Call(^uintptr(0), uintptr(unsafe.Pointer(&p)), 0, uintptr(unsafe.Pointer(&size)), reserveCommit, readWrite)
+	if status != 0 {
+		return nil, false
+	}
+	return unsafe.Slice(p, n), true
+}
+func releaseRegion(m mapping) {
+	p := unsafe.SliceData(m.data)
+	var size uintptr
+	const release = 0x8000
+	freeVM.Call(^uintptr(0), uintptr(unsafe.Pointer(&p)), uintptr(unsafe.Pointer(&size)), release)
 }

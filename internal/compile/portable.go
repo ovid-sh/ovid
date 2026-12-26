@@ -45,7 +45,7 @@ func CompilePortable(p *ir.Program, target string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "ovid-build-*")
+	dir, err := hostfs.BuildDir()
 	if err != nil {
 		return nil, err
 	}

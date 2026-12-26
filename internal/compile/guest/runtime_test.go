@@ -28,7 +28,9 @@ func TestVectors(t *testing.T) {
 
 func TestMappingLifetime(t *testing.T) {
 	initImage("", nil, nil)
-	// Simulate backing storage larger than the initial guest region.
+	// Restore the host allocation before the next image releases it.
+	original := mem
+	defer func() { mem = original }()
 	mem = append(mem, 0)[:len(mem)]
 	last := int64(len(mem)) - 1
 	for _, b := range [][]byte{read(last), write(last)} {

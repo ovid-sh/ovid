@@ -53,7 +53,10 @@ Ovid translates the checked, lowered program to temporary Go source and
 links the Go runtime into the executable. These builds support arguments,
 stdio, heap allocation (up to 1 GiB of guest address space), basic files,
 directory reads, clocks and randomness. WASI file access needs preopened
-directories. WASI Preview 1 cannot enforce Unix permission bits, so the
+directories. WASI guests use a 24 MiB pool for the initial image and
+written pages. Untouched pages in later mappings take no pool space.
+Exhausting the pool exits with code 71. The WebAssembly host must also
+have space to instantiate the module and run Go. WASI Preview 1 cannot enforce Unix permission bits, so the
 runtime rejects chmod, file creation modes other than 0666 and directory
 creation modes other than 0777. This includes private temporary files.
 Windows supports 0666 file creation and exclusive write-only 0600

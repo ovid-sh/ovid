@@ -85,8 +85,8 @@ var capBase int64
 // Keep later mappings sorted by guest address. Releasing a heap mapping
 // must leave independently mapped regions and their addresses intact.
 type mapping struct {
-	base int64
-	data []byte
+	base, size int64
+	data       []byte
 }
 
 var mappings []mapping
@@ -97,7 +97,8 @@ const addressLimit = 1 << 30
 func pageRound(n int64) int64 { return (n + pageSize - 1) &^ (pageSize - 1) }
 
 func mapRegion(n int64) int64 {
-	if n <= 0 || n > addressLimit {
+	// Bound the Go metadata for sparse WASI mappings as well.
+	if n <= 0 || n > addressLimit || (runtime.GOOS == "wasip1" && len(mappings) >= 8192) {
 		return -12
 	}
 	n = pageRound(n)
@@ -108,19 +109,24 @@ func mapRegion(n int64) int64 {
 		if m.base-p >= n {
 			break
 		}
-		p = m.base + int64(len(m.data))
+		p = m.base + m.size
 		i++
 	}
 	if p+n > addressLimit {
 		return -12
 	}
-	mappings = slices.Insert(mappings, i, mapping{p, make([]byte, n)})
+	data, ok := allocateRegion(p, n)
+	if !ok {
+		return -12
+	}
+	mappings = slices.Insert(mappings, i, mapping{p, n, data})
 	return p
 }
 
 func unmapRegion(p, n int64) int64 {
 	for i, m := range mappings {
-		if m.base == p && n > 0 && n <= addressLimit && int64(len(m.data)) == pageRound(n) {
+		if m.base == p && n > 0 && n <= addressLimit && m.size == pageRound(n) {
+			releaseRegion(m)
 			mappings = slices.Delete(mappings, i, i+1)
 			return 0
 		}
@@ -130,7 +136,7 @@ func unmapRegion(p, n int64) int64 {
 
 // Limit both length and capacity so a syscall cannot extend its buffer
 // into allocation slack or an adjacent mapping.
-func read(p int64) []byte {
+func segment(p int64, writing bool) []byte {
 	if p < roBase {
 		panic("invalid address")
 	}
@@ -139,34 +145,126 @@ func read(p int64) []byte {
 	}
 	for _, m := range mappings {
 		off := p - m.base
-		if uint64(off) < uint64(len(m.data)) {
-			return m.data[off:len(m.data):len(m.data)]
+		if uint64(off) < uint64(m.size) {
+			return regionBytes(m, p, writing)
 		}
 	}
 	panic("unmapped address")
 }
+func read(p int64) []byte { return segment(p, false) }
 func write(p int64) []byte {
 	if p < capBase {
 		panic("invalid write")
 	}
-	return read(p)
+	return segment(p, true)
 }
-func load8(p int64) int64  { return int64(read(p)[0]) }
-func load16(p int64) int64 { return int64(binary.LittleEndian.Uint16(read(p))) }
-func load32(p int64) int64 { return int64(binary.LittleEndian.Uint32(read(p))) }
-func load64(p int64) int64 { return int64(binary.LittleEndian.Uint64(read(p))) }
-func store8(p, v int64)    { write(p)[0] = byte(v) }
-func store16(p, v int64)   { binary.LittleEndian.PutUint16(write(p), uint16(v)) }
-func store32(p, v int64)   { binary.LittleEndian.PutUint32(write(p), uint32(v)) }
-func store64(p, v int64)   { binary.LittleEndian.PutUint64(write(p), uint64(v)) }
-func cstr(p int64) string  { b := read(p); return string(b[:bytes.IndexByte(b, 0)]) }
+
+// Only continue a split access within the original mapping.
+func checkSpan(p, n int64) {
+	if p >= roBase && p < int64(len(mem)) && n >= 0 && n <= int64(len(mem))-p {
+		return
+	}
+	for _, m := range mappings {
+		if p >= m.base && n >= 0 && p-m.base <= m.size-n {
+			return
+		}
+	}
+	panic("invalid memory range")
+}
+
+// A sparse mapping can split even an unaligned word across two pages.
+func load8(p int64) int64 { return int64(read(p)[0]) }
+func store8(p, v int64)   { write(p)[0] = byte(v) }
+func loadWord(p, n int64) int64 {
+	b := read(p)
+	if int64(len(b)) < n {
+		checkSpan(p, n)
+		var word [8]byte
+		k := copy(word[:], b)
+		copy(word[k:n], read(p + int64(k))[:n-int64(k)])
+		b = word[:]
+	}
+	switch n {
+	case 2:
+		return int64(binary.LittleEndian.Uint16(b))
+	case 4:
+		return int64(binary.LittleEndian.Uint32(b))
+	default:
+		return int64(binary.LittleEndian.Uint64(b))
+	}
+}
+func load16(p int64) int64 { return loadWord(p, 2) }
+func load32(p int64) int64 { return loadWord(p, 4) }
+func load64(p int64) int64 { return loadWord(p, 8) }
+func storeWord(p, v, n int64) {
+	var word [8]byte
+	binary.LittleEndian.PutUint64(word[:], uint64(v))
+	putBytes(p, word[:n])
+}
+func store16(p, v int64) { storeWord(p, v, 2) }
+func store32(p, v int64) { storeWord(p, v, 4) }
+func store64(p, v int64) { storeWord(p, v, 8) }
+func putBytes(p int64, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	b := write(p)
+	if len(src) > len(b) {
+		checkSpan(p, int64(len(src)))
+	}
+	for len(src) > 0 {
+		k := copy(b, src)
+		src = src[k:]
+		p += int64(k)
+		if len(src) > 0 {
+			b = write(p)
+		}
+	}
+}
+func zeroBytes(p, n int64) {
+	checkSpan(p, n)
+	for n > 0 {
+		b := write(p)
+		k := min(n, int64(len(b)))
+		clear(b[:k])
+		p += k
+		n -= k
+	}
+}
+func cstr(p int64) string {
+	start := p
+	var buf []byte
+	for {
+		b := read(p)
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			return string(append(buf, b[:i]...))
+		}
+		p += int64(len(b))
+		checkSpan(start, p-start+1)
+		buf = append(buf, b...)
+	}
+}
+
+func outOfMemory() {
+	os.Stderr.WriteString("out of memory\n")
+	os.Exit(71)
+}
 
 func start(ro string, entry func(int64) int64) {
-	initImage(ro, os.Args, os.Environ())
+	if !initImage(ro, os.Args, os.Environ()) {
+		outOfMemory()
+	}
 	os.Exit(int(entry(capBase) & 255))
 }
 
-func initImage(ro string, args, env []string) {
+func initImage(ro string, args, env []string) bool {
+	for _, m := range mappings {
+		releaseRegion(m)
+	}
+	if mem != nil {
+		releaseRegion(mapping{data: mem})
+	}
+	mem = nil
 	mappings = nil
 	capBase = (roBase + int64(len(ro)) + 7) &^ 7
 	argv := capBase + 48
@@ -180,8 +278,15 @@ func initImage(ro string, args, env []string) {
 		}
 	}
 	heap = pageRound(heap)
-	const size = 8 << 20
-	mem = make([]byte, heap+size)
+	const size = 1 << 20
+	if heap+size > addressLimit {
+		return false
+	}
+	var ok bool
+	mem, ok = allocateRegion(0, heap+size)
+	if !ok {
+		return false
+	}
 	copy(mem[roBase:], ro)
 	putVector := func(base int64, values []string) {
 		for i, s := range values {
@@ -197,6 +302,7 @@ func initImage(ro string, args, env []string) {
 	store64(capBase+8, argv)
 	store64(capBase+16, heap)
 	store64(capBase+32, size)
+	return true
 }
 
 type descriptor struct {
@@ -299,7 +405,7 @@ type fileStat struct {
 }
 
 func (s fileStat) store(p int64) {
-	clear(write(p)[:144])
+	zeroBytes(p, 144)
 	store64(p, s.dev)
 	store64(p+8, s.ino)
 	store64(p+16, s.links)
@@ -395,6 +501,9 @@ func openFile(path string, flags, mode int64) int64 {
 	if flags&appendFlag != 0 {
 		host |= os.O_APPEND
 	}
+	if flags&directory != 0 {
+		host |= directoryFlag
+	}
 	opened, err := openHost(path, host, hostMode(mode))
 	if err != nil {
 		return status(err)
@@ -433,15 +542,21 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 		if c == 0 {
 			return 0
 		}
+		// Linux permits short reads and writes at a page boundary.
+		buf := read(b)
+		if n == 0 || n == 17 {
+			buf = write(b)
+		}
+		buf = buf[:min(c, int64(len(buf)))]
 		var count int
 		var err error
 		switch n {
 		case 0:
-			count, err = file.Read(write(b)[:c])
+			count, err = file.Read(buf)
 		case 1:
-			count, err = file.Write(read(b)[:c])
+			count, err = file.Write(buf)
 		case 17:
-			count, err = file.ReadAt(write(b)[:c], d)
+			count, err = file.ReadAt(buf, d)
 		case 18:
 			// Linux pwrite on an O_APPEND descriptor appends even when
 			// given an explicit offset. Go rejects WriteAt in this mode.
@@ -451,12 +566,12 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 				if seekErr != nil {
 					return status(seekErr)
 				}
-				count, err = file.Write(read(b)[:c])
+				count, err = file.Write(buf)
 				if _, seekErr = file.Seek(pos, io.SeekStart); seekErr != nil && count == 0 && err == nil {
 					return status(seekErr)
 				}
 			} else {
-				count, err = file.WriteAt(read(b)[:c], d)
+				count, err = file.WriteAt(buf, d)
 			}
 		}
 		if count > 0 {
@@ -493,7 +608,12 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 	case 11:
 		return unmapRegion(a, b)
 	case 28:
-		clear(write(a)[:b])
+		if runtime.GOOS == "wasip1" && a >= int64(len(mem)) && a%pageSize == 0 && b%pageSize == 0 && b > 0 && b <= addressLimit && a <= addressLimit-b {
+			checkSpan(a, b)
+			releaseRegion(mapping{base: a, size: b})
+		} else {
+			zeroBytes(a, b)
+		}
 		return 0
 	case 39:
 		return int64(os.Getpid())
@@ -536,7 +656,8 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 	case 257:
 		return openFile(cstr(b), c, d)
 	case 318:
-		count, err := rand.Read(write(a)[:b])
+		buf := write(a)
+		count, err := rand.Read(buf[:min(b, int64(len(buf)))])
 		if err != nil {
 			return status(err)
 		}
@@ -575,13 +696,13 @@ func getdents(fd, p, size int64) int64 {
 			break
 		}
 		at := p + used
-		clear(write(at)[:n])
+		zeroBytes(at, n)
 		file.offset++
 		store64(at, entry.ino)
 		store64(at+8, file.offset)
 		store16(at+16, n)
 		store8(at+18, int64(entry.kind))
-		copy(write(at+19), entry.name)
+		putBytes(at+19, []byte(entry.name))
 		used += n
 		file.pending = file.pending[1:]
 	}
