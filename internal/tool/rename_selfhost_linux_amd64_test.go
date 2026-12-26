@@ -104,6 +104,13 @@ func Alpha() i64 { return 1 }
 func main() i64 { return Alpha() }
 `
 		dir := mkmod(t, map[string]string{"demo/demo.ov": src})
+		marker := filepath.Join(dir, ".ovid-write.lock")
+		if err := os.WriteFile(marker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(self, "rename", "Alpha", "Beta", dir, "--std", "../../std").CombinedOutput(); err == nil || lastJSONObj(t, out)["error"] != "lock" {
+			t.Fatalf("ignored shared marker: %s", out)
+		}
 		out, err := exec.Command(self, "rename", "Alpha", "Beta", dir, "--dry-run", "--std", "../../std").CombinedOutput()
 		if err != nil {
 			t.Fatalf("dry-run rename failed: %v\n%s", err, out)
