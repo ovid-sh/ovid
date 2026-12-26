@@ -230,7 +230,10 @@ The Ovid TLS server requires an X25519 key share in the first ClientHello.
 With Go 1.27.5, clients using the default TLS configuration may omit that
 share. The Go CLI offers X25519 alongside a hybrid share by default and
 honors the `tlsmlkem=0` and `tlssecpmlkem=0` settings in `GODEBUG`. With
-`tlsmlkem=0`, fetches offer only X25519 and P-256 so Go sends X25519 first.
+`tlsmlkem=0`, fetches first offer X25519 and P-256 so Go sends X25519 first.
+If TLS negotiation fails before the HTTP request, the CLI can retry once
+with P-384 and P-521 also enabled. Certificate validation failures are
+final. Both attempts share the same timeout.
 
 By default, fetches verify certificates against system roots, respect proxy
 settings and reuse connections. For a private package server, set
