@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package guest
 
@@ -6,16 +6,17 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	sys "syscall"
 )
 
 type descriptor struct {
 	*os.File
 	appendMode bool
-
-	pending []dirRecord
-	cookie  uint64
-	offset  int64
+	private    bool
+	pending    []dirRecord
+	cookie     uint64
+	offset     int64
 }
 
 var files = map[int64]*descriptor{0: {File: os.Stdin}, 1: {File: os.Stdout}, 2: {File: os.Stderr}}
@@ -218,7 +219,7 @@ func openFile(path string, flags, mode int64) int64 {
 	}
 	fd := nextFD
 	nextFD++
-	files[fd] = &descriptor{File: opened, appendMode: flags&appendFlag != 0}
+	files[fd] = &descriptor{File: opened, private: runtime.GOOS == "windows" && flags&create != 0 && mode&07777 == 0600, appendMode: flags&appendFlag != 0}
 	return fd
 }
 

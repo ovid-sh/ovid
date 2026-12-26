@@ -55,7 +55,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
+      - run: go test ./internal/compile/guest
       - run: go test ./internal/module ./internal/tool -run '^TestWindows'
+      - run: go test ./internal/tool -run '^TestBuildTargets/windows$'
 
   # TestBuildTargets also executes the macOS build on Apple Silicon.
   macos:
