@@ -200,10 +200,23 @@ func main(io *ovid/io.Cap) i64 {
   return ext/calc.Add10(32)
 }
 `
-	goDir := mkmod(t, map[string]string{
+	consumer := map[string]string{
 		"ovid.mod":    fmt.Sprintf("module app\nentry app\nfetch ext/calc %s/ext/calc.ov\n", baseURL),
 		"app/main.ov": consumerApp,
-	})
+	}
+	// Ovid needs X25519 in the first ClientHello even when the user
+	// opts out of hybrid shares. Each fetch starts with an empty cache.
+	for _, setting := range []string{"tlsmlkem=0", "tlssecpmlkem=0"} {
+		t.Run(setting, func(t *testing.T) {
+			t.Setenv("GODEBUG", setting)
+			dir := mkmod(t, consumer)
+			var out bytes.Buffer
+			if code := Fetch(dir, FetchOpts{}, &out); code != ExitOK {
+				t.Fatalf("HTTPS fetch exit=%d: %s", code, out.String())
+			}
+		})
+	}
+	goDir := mkmod(t, consumer)
 	var fout bytes.Buffer
 	if code := Fetch(goDir, FetchOpts{Pin: true}, &fout); code != ExitOK {
 		t.Fatalf("Go Fetch --pin against Ovid HTTPS pkgserver exit=%d:\n%s", code, fout.String())

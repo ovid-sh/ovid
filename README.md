@@ -258,9 +258,14 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 The Ovid TLS server requires an X25519 key share in the first ClientHello.
 With Go 1.27.5, clients using the default TLS configuration may omit that
-share. The Go CLI offers X25519 alongside the hybrid key share for all
-HTTPS fetches. It verifies certificates against the system roots by default.
-For a private package server, set `OVID_CA_FILE` to its CA bundle in PEM format.
+share. The Go CLI offers X25519 alongside a hybrid share by default and
+honors the `tlsmlkem=0` and `tlssecpmlkem=0` settings in `GODEBUG`. With
+`tlsmlkem=0`, fetches offer only X25519 and P-256 so Go sends X25519 first.
+
+By default, fetches verify certificates against system roots, respect proxy
+settings and reuse connections. For a private package server, set
+`OVID_CA_FILE` to its CA bundle in PEM format. These fetches connect directly
+and use a separate transport for each request.
 
 ## Not yet
 
