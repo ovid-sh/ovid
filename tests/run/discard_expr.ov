@@ -1,0 +1,13 @@
+// Value expressions may stand alone. Discard the result, not the effects.
+// stdout: "ok\n"
+package demo
+import ovid/io
+
+func main(io *ovid/io.Cap) i64 {
+  var x i64 = 1
+  x | 2
+  ^x
+  wadd(x, 1)
+  ovid/io.Print(io, "ok\n") | 2
+  return 0
+}
