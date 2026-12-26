@@ -142,6 +142,18 @@ func (c *corpusCase) runWant() (runWant, error) {
 // TestCorpusRun builds every program of tests/run and, where the host can
 // execute the result, checks its exit code and stdout.
 func TestCorpusRun(t *testing.T) {
+	testCorpusRun(t, "")
+}
+
+// Run with OVID_TEST_WASI=1 and Node 22+ to exercise portable codegen.
+func TestCorpusWASI(t *testing.T) {
+	if os.Getenv("OVID_TEST_WASI") != "1" {
+		t.Skip("set OVID_TEST_WASI=1 to run the WASI corpus")
+	}
+	testCorpusRun(t, "wasm")
+}
+
+func testCorpusRun(t *testing.T, target string) {
 	for _, c := range corpus(t, "run") {
 		t.Run(c.name, func(t *testing.T) {
 			want, err := c.runWant()
@@ -150,14 +162,25 @@ func TestCorpusRun(t *testing.T) {
 			}
 			bin := filepath.Join(t.TempDir(), "prog")
 			var b bytes.Buffer
-			if code := Build(c.root, bin, &b); code != 0 {
+			if code := BuildWith(c.root, BuildOpts{Target: target, Out: bin}, &b); code != 0 {
 				t.Fatalf("tests/%s does not build:\n%s", c.name, b.String())
 			}
-			if !canExec {
+			if target == "" && !canExec {
 				t.Skipf("built only: %s/%s cannot execute linux/amd64 binaries", runtime.GOOS, runtime.GOARCH)
 			}
 			var stdout, stderr bytes.Buffer
 			cmd := exec.Command(bin, want.args...)
+			if target == "wasm" {
+				// Give close_handle a writable /dev/null stand-in inside the guest.
+				root := t.TempDir()
+				if err := os.Mkdir(filepath.Join(root, "dev"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "dev", "null"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				cmd = exec.Command("node", append([]string{"testdata/wasi.cjs", root, bin}, want.args...)...)
+			}
 			cmd.Stdin = strings.NewReader(want.stdin)
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			exit := 0

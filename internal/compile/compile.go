@@ -107,9 +107,9 @@ func CompileAllOpts(p *ir.Program, opts CompileOpts) (*Output, error) {
 	return o, nil
 }
 
-func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
+func newGenerator(p *ir.Program, opts CompileOpts) (*cg, error) {
 	if p == nil {
-		return nil, nil, fmt.Errorf("nil program")
+		return nil, fmt.Errorf("nil program")
 	}
 	c := &cg{
 		prog:       p,
@@ -130,7 +130,7 @@ func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
 		for _, fn := range pkg.Funcs {
 			key := pkg.Path + "." + fn.Name
 			if _, ok := c.funcLabel[key]; ok {
-				return nil, nil, fmt.Errorf("duplicate func %s", key)
+				return nil, fmt.Errorf("duplicate func %s", key)
 			}
 			c.funcLabel[key] = c.b.NewLabel()
 			var ps []string
@@ -142,8 +142,17 @@ func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
 	}
 	mainKey := p.Entry + ".main"
 	if _, ok := c.funcLabel[mainKey]; !ok {
-		return nil, nil, fmt.Errorf("missing %s", mainKey)
+		return nil, fmt.Errorf("missing %s", mainKey)
 	}
+	return c, nil
+}
+
+func compileProg(p *ir.Program, opts CompileOpts) ([]byte, *cg, error) {
+	c, err := newGenerator(p, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	mainKey := p.Entry + ".main"
 	if err := c.emitStartup(c.funcLabel[mainKey]); err != nil {
 		return nil, nil, err
 	}
@@ -399,7 +408,7 @@ func capOff(p *ir.Program, name string) (int32, error) {
 	return 0, fmt.Errorf("missing ovid/io.Cap")
 }
 
-func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
+func (c *cg) prepareFunc(pkg *ir.Package, fn *ir.Func) {
 	c.pkg = pkg
 	c.fn = fn
 	c.elide = c.elideFuncs[fn.ID]
@@ -408,6 +417,10 @@ func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
 		c.consts[cn.Name] = cn.Value
 	}
 	c.bindFunc(fn)
+}
+
+func (c *cg) emitFunc(pkg *ir.Package, fn *ir.Func) error {
+	c.prepareFunc(pkg, fn)
 	c.localBytes = int32(8 * c.live)
 	peak := stmtsMax(fn.Body)
 	tempBytes := int32(0)

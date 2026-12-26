@@ -8,7 +8,8 @@ known what was expected, what was found, and a hint. Edits can be made by
 hand or through id-addressed batch edits that are checked before they are
 written.
 
-The compiler emits static Linux x86-64 ELF binaries with no libc. It is
+The default output is a static Linux x86-64 ELF binary with no libc.
+The Go toolchain can also target Windows, macOS, Linux ARM64 and WASI. Ovid is
 written twice: in Go (`cmd/ovid`, the toolchain agents use today) and in
 Ovid itself (`prog/`, the self-hosted compiler).
 
@@ -21,6 +22,45 @@ ovid run            # hello, world
 ovid test           # runs TestGreeting
 ovid help           # overview; `ovid help agent` is everything before a first edit
 ```
+
+## Cross-compilation
+
+From a module directory, use the Go version of `ovid` to build an Ovid program.
+
+```sh
+ovid build --target linux   -o bin/hello-linux
+ovid build --target windows -o bin/hello.exe
+ovid build --target macos   -o bin/hello-mac
+ovid build --target wasm    -o bin/hello.wasm
+wasmtime bin/hello.wasm
+```
+
+| Target | Default platform | Other supported platform |
+|---|---|---|
+| `linux` | `linux/amd64` | `linux/arm64` |
+| `windows` | `windows/amd64` | `windows/arm64` |
+| `macos` or `darwin` | `darwin/arm64` | `darwin/amd64` (Intel) |
+| `wasm` | `wasip1/wasm` (WASI Preview 1 command) | |
+
+You can pass any platform in the table directly to `--target`. Without `-o`,
+the output is `bin/<module name>` with `.exe` on Windows targets and `.wasm`
+on WASI. Use distinct output paths to keep Linux and macOS builds together.
+
+All targets except `linux/amd64` need Go 1.22+ on the build host's PATH.
+Ovid translates the checked, lowered program to temporary Go source and
+links the Go runtime into the executable. These builds support arguments,
+stdio, heap allocation (up to 1 GiB of guest address space), basic files,
+directory reads, clocks and randomness. WASI file access needs preopened
+directories. Unsupported system calls, including sockets, process creation,
+file mapping and locking, return ENOSYS (38). Runtime traps use Go panics.
+The syscall receipt, `--verify-elide`, `ovid run`, `ovid test` and the
+self-hosted compiler's output remain specific to Linux x86-64.
+
+To cross-compile the **Ovid CLI itself**, run `./scripts/build-tools.sh` from
+the repository root. It writes the four default builds under
+`bin/<os>-<arch>/`. A WASI-hosted CLI can check modules and emit Linux
+x86-64 binaries in a writable preopened directory. Commands that launch
+external tools or programs require a host with process support.
 
 ## A module
 
@@ -42,7 +82,7 @@ a package of its own with one of those paths is an error (`reserved_path`),
 and `ovid.mod` has no way to name another standard library. Only the shipped
 `ovid/io` may call `syscall`, so what a checked program can ask of the kernel
 is what `std/ovid/io` asks. `ovid build` lists the system calls the program
-it wrote can reach (`"syscalls":[1,9,60]` for hello), which is enough to run
+it wrote for Linux x86-64 can reach (`"syscalls":[1,9,60]` for hello), which is enough to run
 it under a seccomp filter that allows nothing else.
 
 ## Commands
@@ -59,7 +99,7 @@ successful `show` prints a header and the source with no JSON line, and
 |---|---|
 | `ovid init <dir>` | new module with a main and a test |
 | `ovid check [--facts]` | errors, then a summary with the module revision |
-| `ovid build [-o out] [--verify-elide]` / `ovid run [-- args]` | compile, leaving out `_test.ov` files (`--verify-elide` uses Z3 to elide proved redundant overflow and bounds checks); run passes stdio and the exit code through and reports a death by signal on stderr, on Linux with the statement and call stack |
+| `ovid build [--target platform] [-o out] [--verify-elide]` / `ovid run [-- args]` | compile, leaving out `_test.ov` files (`--verify-elide` uses Z3 to elide proved redundant overflow and bounds checks); run passes stdio and the exit code through and reports a death by signal on stderr, on Linux with the statement and call stack |
 | `ovid run --json [--timeout 5s] [--max-output N]` | run with the output captured: one last line with `exit` or `signal`, `stdout`, `stderr`, and `truncated` |
 | `ovid test [--run substr] [--list]` | each `TestX(io *ovid/io.Cap) i64` in its own process; 0 passes; a failure names the `return` that produced it, a crash its signal (on Linux, the statement and call stack) |
 | `ovid verify [--pkg P] [--func F] [--std]` | deductive formal verification (VCGen + Z3) of signed `i64` overflow, div-by-zero, bounds, and `// @requires`/`@ensures`/`@invariant`/`@assert` specs (`TestStdParsersVerified` guards 50 std DNS, HTTP, X.509, and TLS parsers at `proved`) |
@@ -213,4 +253,4 @@ connections. Behind a proxy every client is the proxy's address: raise
 
 ## Not yet
 
-`ovid/tls` and `ovid/http` provide a pure-Ovid RFC 8446 TLS 1.3 client and server (`TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, `X25519`, Ed25519, ECDSA P-256, RSA-PSS-SHA256), `examples/pkgserver` serves both `http://` and `https://`, and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS session resumption/0-RTT, HTTP/2, and non-`x86_64` backends remain future work. See `COMMITMENTS.md`.
+`ovid/tls` and `ovid/http` provide a pure-Ovid RFC 8446 TLS 1.3 client and server (`TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, `X25519`, Ed25519, ECDSA P-256, RSA-PSS-SHA256), `examples/pkgserver` serves both `http://` and `https://`, and both the Go toolchain and self-hosted compiler resolve `https://` `ovid.mod` `fetch` packages. TLS session resumption/0-RTT and HTTP/2 remain future work. See `COMMITMENTS.md`.

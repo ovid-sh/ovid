@@ -183,8 +183,9 @@ func main() {
 		a := parse(cmd, argv, []string{"C"}, []string{"facts"})
 		os.Exit(tool.Check(dirArg(a, 0), a.bools["facts"], w))
 	case "build":
-		a := parse(cmd, argv, []string{"C", "o", "verify-timeout", "z3", "jobs"}, []string{"verify-elide", "no-cache"})
+		a := parse(cmd, argv, []string{"C", "o", "target", "verify-timeout", "z3", "jobs"}, []string{"verify-elide", "no-cache"})
 		o := tool.BuildOpts{
+			Target:      a.vals["target"],
 			Out:         a.vals["o"],
 			VerifyElide: a.bools["verify-elide"],
 			NoCache:     a.bools["no-cache"],
