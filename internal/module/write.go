@@ -1,6 +1,7 @@
 package module
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,10 +16,10 @@ import (
 // failure there changes no file. Only when all of them are written are
 // they renamed into place, one by one, in path order, and then each
 // directory is fsynced. If a rename fails, written lists the files already
-// replaced, and the rest are as they were: an existing file with its old
-// text, a new one still absent. If a directory sync fails, written lists
+// replaced. A RecoveryError identifies any path needing manual recovery.
+// If a directory sync fails, written lists
 // every file, all with their new text, whose rename may not yet be
-// durable. Temp files not renamed are removed (a process killed between
+// durable. Temps outside recovery are removed (a process killed between
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
@@ -49,6 +50,12 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 	dirs := map[string]bool{}
 	for _, p := range paths {
 		if err := renameFile(tmps[p], p); err != nil {
+			if recovery, ok := errors.AsType[*hostfs.RecoveryError](err); ok {
+				delete(tmps, p)
+				if recovery.Published {
+					written = append(written, p)
+				}
+			}
 			return written, err
 		}
 		delete(tmps, p)
@@ -108,8 +115,10 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := hostfs.Publish(t, p); err != nil {
-		os.Remove(t)
+	if err := renameFile(t, p); err != nil {
+		if _, ok := errors.AsType[*hostfs.RecoveryError](err); !ok {
+			os.Remove(t)
+		}
 		return err
 	}
 	return nil
