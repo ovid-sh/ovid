@@ -5,6 +5,7 @@ package guest
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	sys "syscall"
 	"unsafe"
 )
@@ -61,3 +62,9 @@ func allocateRegion(_, n int64) ([]byte, bool) {
 	return b, err == nil
 }
 func releaseRegion(m mapping) { _ = sys.Munmap(m.data) }
+
+func openHost(path string, flags int, mode os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, flags, mode)
+}
+func makeDir(path string, mode os.FileMode) error       { return os.Mkdir(path, mode) }
+func (f *descriptor) changeMode(mode os.FileMode) error { return f.Chmod(mode) }

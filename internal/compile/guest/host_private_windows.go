@@ -18,3 +18,18 @@ func openHost(path string, flags int, mode os.FileMode) (*os.File, error) {
 	}
 	return hostfs.CreatePrivate(path)
 }
+
+func makeDir(path string, mode os.FileMode) error {
+	if mode == 0777 {
+		return os.Mkdir(path, mode)
+	}
+	return hostfs.CreateDir(path, mode)
+}
+
+func (f *descriptor) changeMode(mode os.FileMode) error {
+	// Keep the protected DACL on publication even for public output.
+	if f.private && (mode == 0600 || mode == 0644 || mode == 0755) {
+		return nil
+	}
+	return sys.ENOSYS
+}

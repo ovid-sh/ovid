@@ -2,6 +2,7 @@ package guest
 
 import (
 	"encoding/binary"
+	"os"
 	sys "syscall"
 	"unsafe"
 )
@@ -77,3 +78,18 @@ func (s *fileStat) fillStat(st *sys.Stat_t) {
 	split := func(ns uint64) [2]int64 { return [2]int64{int64(ns / 1e9), int64(ns % 1e9)} }
 	s.atime, s.mtime, s.ctime = split(st.Atime), split(st.Mtime), split(st.Ctime)
 }
+
+// Preview 1 cannot enforce Unix permission bits on creation.
+func openHost(path string, flags int, mode os.FileMode) (*os.File, error) {
+	if flags&os.O_CREATE != 0 && mode != 0666 {
+		return nil, sys.ENOSYS
+	}
+	return os.OpenFile(path, flags, mode)
+}
+func makeDir(path string, mode os.FileMode) error {
+	if mode != 0777 {
+		return sys.ENOSYS
+	}
+	return os.Mkdir(path, mode)
+}
+func (f *descriptor) changeMode(os.FileMode) error { return sys.ENOSYS }

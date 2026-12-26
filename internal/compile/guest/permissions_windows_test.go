@@ -49,3 +49,29 @@ func TestPrivateCreation(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+func TestDirectoryPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "child")
+	if err := makeDir(path, 0770); err == nil {
+		t.Fatal("unsupported directory mode accepted")
+	}
+	if err := makeDir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+  $ErrorActionPreference = "Stop"
+  $acl = [System.IO.Directory]::GetAccessControl($env:OVID_TEST_DIR)
+  $rules = $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
+  if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 2) {throw $acl.Sddl}
+  $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  foreach ($rule in $rules) {
+    if ($rule.IdentityReference.Value -eq $owner) {continue}
+    if ($rule.IdentityReference.Value -ne "S-1-1-0" -or
+       ($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Write)) { throw $acl.Sddl }
+  }
+ `)
+	cmd.Env = append(os.Environ(), "OVID_TEST_DIR="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("directory ACL: %v %s", err, out)
+	}
+}

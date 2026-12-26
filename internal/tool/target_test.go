@@ -34,9 +34,16 @@ func main(io *ovid/io.Cap) i64 {
 		{"wasm", "wasip1/wasm", ".wasm", "\x00asm\x01\x00\x00\x00"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
+			// A portable build must not consult the caller's shared cache.
+			cache := filepath.Join(t.TempDir(), "shared")
+			t.Setenv("GOCACHE", cache)
+			t.Setenv("GOCACHEPROG", filepath.Join(t.TempDir(), "missing-helper"))
 			var b bytes.Buffer
 			if code := BuildWith(dir, BuildOpts{Target: tc.target}, &b); code != 0 {
 				t.Fatal(b.String())
+			}
+			if _, err := os.Stat(cache); !os.IsNotExist(err) {
+				t.Fatalf("used shared cache: %v", err)
 			}
 			var receipt map[string]any
 			if err := json.Unmarshal(b.Bytes(), &receipt); err != nil {

@@ -1,3 +1,5 @@
+//go:build linux || darwin || windows || wasip1
+
 package guest
 
 import (

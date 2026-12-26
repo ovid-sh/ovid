@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"ovid/internal/compile"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -154,6 +155,8 @@ func TestCorpusWASI(t *testing.T) {
 }
 
 func testCorpusRun(t *testing.T, target string) {
+	var builder compile.PortableBuilder
+	defer builder.Close()
 	for _, c := range corpus(t, "run") {
 		t.Run(c.name, func(t *testing.T) {
 			want, err := c.runWant()
@@ -162,7 +165,7 @@ func testCorpusRun(t *testing.T, target string) {
 			}
 			bin := filepath.Join(t.TempDir(), "prog")
 			var b bytes.Buffer
-			if code := BuildWith(c.root, BuildOpts{Target: target, Out: bin}, &b); code != 0 {
+			if code := buildWith(c.root, BuildOpts{Target: target, Out: bin}, &b, &builder); code != 0 {
 				t.Fatalf("tests/%s does not build:\n%s", c.name, b.String())
 			}
 			if target == "" && !canExec {

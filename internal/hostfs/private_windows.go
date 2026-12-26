@@ -13,8 +13,8 @@ var (
 	volumeInfo = sys.NewLazyDLL("kernel32.dll").NewProc("GetVolumeInformationByHandleW")
 )
 
-// Directories pass their protected ACL on to generated files and subdirectories.
-func privateAttributes(inherit string) (*sys.SecurityAttributes, error) {
+// A protected DACL blocks inheritable write grants from a shared parent.
+func creationAttributes(inherit string, publicRead bool) (*sys.SecurityAttributes, error) {
 	token, err := sys.OpenCurrentProcessToken()
 	if err != nil {
 		return nil, err
@@ -28,8 +28,12 @@ func privateAttributes(inherit string) (*sys.SecurityAttributes, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Protected DACL, full access for the creating user only.
-	sddl, err := sys.UTF16PtrFromString("D:P(A;" + inherit + ";FA;;;" + sid + ")")
+	acl := "D:P(A;" + inherit + ";FA;;;" + sid + ")"
+	if publicRead {
+		// Everyone may read and traverse a 0755 directory.
+		acl += "(A;OICI;FRFX;;;WD)"
+	}
+	sddl, err := sys.UTF16PtrFromString(acl)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +64,7 @@ func CreatePrivate(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	sa, err := privateAttributes("")
+	sa, err := creationAttributes("", false)
 	if err != nil {
 		return nil, err
 	}
@@ -80,17 +84,28 @@ func CreatePrivate(path string) (*os.File, error) {
 
 func BuildDir() (string, error) {
 	path := filepath.Join(os.TempDir(), "ovid-build-"+rand.Text())
-	p, err := sys.UTF16PtrFromString(path)
-	if err != nil {
+	if err := CreateDir(path, 0700); err != nil {
 		return "", err
 	}
-	sa, err := privateAttributes("OICI")
+	return path, nil
+}
+
+// CreateDir supplies the DACL at creation, before any child can be written.
+func CreateDir(path string, mode os.FileMode) error {
+	if mode != 0700 && mode != 0755 {
+		return sys.ENOSYS
+	}
+	p, err := sys.UTF16PtrFromString(path)
 	if err != nil {
-		return "", err
+		return err
+	}
+	sa, err := creationAttributes("OICI", mode == 0755)
+	if err != nil {
+		return err
 	}
 	defer sys.LocalFree(sys.Handle(sa.SecurityDescriptor))
 	if err = sys.CreateDirectory(p, sa); err != nil {
-		return "", err
+		return err
 	}
 	f, err := os.Open(path)
 	if err == nil {
@@ -99,9 +114,9 @@ func BuildDir() (string, error) {
 	}
 	if err != nil {
 		os.Remove(path)
-		return "", err
+		return err
 	}
-	return path, nil
+	return nil
 }
 
 func Stage(path string) (*os.File, error) {

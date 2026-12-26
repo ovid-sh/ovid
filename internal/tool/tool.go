@@ -202,6 +202,12 @@ func Build(dir, out string, w io.Writer) int {
 // BuildWith compiles a module with optional passes and writes the executable
 // and JSON build receipt.
 func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
+	var builder compile.PortableBuilder
+	defer builder.Close()
+	return buildWith(dir, opts, w, &builder)
+}
+
+func buildWith(dir string, opts BuildOpts, w io.Writer, builder *compile.PortableBuilder) int {
 	target, suffix, err := compile.Target(opts.Target)
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
@@ -228,7 +234,7 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	}
 	prog := serveProgram(m.Prog)
 	if target != "linux/amd64" {
-		bin, err := compile.CompilePortable(prog, target)
+		bin, err := builder.Compile(prog, target)
 		if err == nil {
 			err = module.ReplaceFile(out, bin, 0755)
 		}

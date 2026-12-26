@@ -48,6 +48,9 @@ You can pass any platform in the table directly to `--target`. Without `-o`,
 the output is `bin/<module name>` with `.exe` on Windows targets and `.wasm`
 on WASI. Use distinct output paths to keep Linux and macOS builds together.
 
+Each CLI invocation keeps generated source, Go intermediates and the build
+cache in a private directory removed when the build ends.
+
 All targets except `linux/amd64` need Go 1.27.5+ on the build host's PATH.
 Ovid translates the checked, lowered program to temporary Go source and
 links the Go runtime into the executable. These builds support arguments,
@@ -59,7 +62,9 @@ Exhausting the pool exits with code 71. The WebAssembly host must also
 have space to instantiate the module and run Go. WASI Preview 1 cannot enforce Unix permission bits, so the
 runtime rejects chmod, file creation modes other than 0666 and directory
 creation modes other than 0777. This includes private temporary files.
-Windows supports 0666 file creation and exclusive write-only 0600
+On Windows, 0755 directories grant other users read and traverse access,
+and 0700 directories restrict access to the creating user. Both block
+inherited write grants. Windows supports 0666 file creation and exclusive write-only 0600
 creation on volumes with persistent ACLs. Private temporary files grant
 access only to the creating user. Atomic writes keep this restriction
 even for 0644 and 0755 output. Other chmod requests return ENOSYS.

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux || darwin || wasip1
 
 package guest
 
@@ -26,8 +26,4 @@ func hostStat(file *descriptor, path string) (fileStat, error) {
 	result := fileStat{dev: int64(st.Dev), ino: int64(st.Ino), links: int64(st.Nlink), mode: statMode(info.Mode()), size: info.Size()}
 	result.fillStat(st)
 	return result, nil
-}
-
-func openHost(path string, flags int, mode os.FileMode) (*os.File, error) {
-	return os.OpenFile(path, flags, mode)
 }
