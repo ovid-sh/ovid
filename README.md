@@ -263,7 +263,9 @@ honors the `tlsmlkem=0` and `tlssecpmlkem=0` settings in `GODEBUG`. With
 `tlsmlkem=0`, fetches first offer X25519 and P-256 so Go sends X25519 first.
 If TLS negotiation fails before the HTTP request, the CLI can retry once
 with P-384 and P-521 also enabled. Certificate validation failures are
-final. Both attempts share the same timeout.
+final. Both attempts share the same timeout. An HTTPS proxy negotiates
+its own TLS connection independently of the package server. This also
+applies when the package URL uses plain HTTP.
 
 By default, fetches verify certificates against system roots, respect proxy
 settings and reuse connections. For a private package server, set
