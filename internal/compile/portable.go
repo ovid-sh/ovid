@@ -52,10 +52,14 @@ func CompilePortable(p *ir.Program, target string) ([]byte, error) {
 	if err = os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
 		return nil, err
 	}
+	// The temporary build runs outside Ovid's module. Give it the same
+	// minimum Go version so an older go on PATH cannot silently build it.
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module program\n\ngo 1.27.5\n"), 0600); err != nil {
+		return nil, err
+	}
 	goos, arch, _ := strings.Cut(target, "/")
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", "program", "main.go")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch, "GOWORK=off", "GO111MODULE=off", "GOFLAGS=")
+	cmd := exec.Command("go", "-C", dir, "build", "-trimpath", "-ldflags=-s -w", "-o", "program", "main.go")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch, "GOWORK=off", "GO111MODULE=on", "GOFLAGS=")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("go build for %s: %w: %s", target, err, out)
 	}

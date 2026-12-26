@@ -718,7 +718,7 @@ func (p *parser) varName() (string, ir.Span, string, ir.Span) {
 		return name, ns, "", ir.Span{}
 	}
 	if p.peekByte('=') {
-		p.fail("every local is declared with its type: var "+name+" i64 = ...", "expected a type after "+name)
+		p.fail("every local is declared with its type: var "+name+" i64 = ...", "expected a type after %s", name)
 	}
 	typ, ts := p.parseType()
 	return name, ns, typ, ts

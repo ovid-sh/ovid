@@ -294,11 +294,9 @@ func (c *cg) resolve(pkg *ir.Package, t string) string {
 		star = true
 		t = t[1:]
 	}
-	tpkg := pkg.Path
-	name := t
-	if i := strings.LastIndex(t, "."); i >= 0 {
-		tpkg = t[:i]
-		name = t[i+1:]
+	tpkg, name, ok := strings.CutLast(t, ".")
+	if !ok {
+		tpkg, name = pkg.Path, t
 	}
 	full := tpkg + "." + name
 	if star {
@@ -2210,12 +2208,12 @@ func (c *cg) emitLoad(n *ir.Node, lv int, dst int) error {
 
 // sizeOf is the byte size of struct type t (pkg.T): 8 per field.
 func (c *cg) sizeOf(t string) (int64, error) {
-	i := strings.LastIndex(t, ".")
-	if i < 0 || c.pkgs[t[:i]] == nil {
+	path, name, ok := strings.CutLast(t, ".")
+	if !ok || c.pkgs[path] == nil {
 		return 0, fmt.Errorf("sizeof %s", t)
 	}
-	for _, td := range c.pkgs[t[:i]].Types {
-		if td.Name == t[i+1:] {
+	for _, td := range c.pkgs[path].Types {
+		if td.Name == name {
 			return int64(8 * len(td.Fields)), nil
 		}
 	}
@@ -2228,15 +2226,14 @@ func (c *cg) fieldOff(base *ir.Node, field string) (int32, error) {
 		return 0, fmt.Errorf("field %s on %s", field, bt)
 	}
 	full := strings.TrimPrefix(bt, "*")
-	i := strings.LastIndex(full, ".")
-	if i < 0 {
+	path, name, ok := strings.CutLast(full, ".")
+	if !ok {
 		return 0, fmt.Errorf("type %s", bt)
 	}
-	pkg := c.pkgs[full[:i]]
+	pkg := c.pkgs[path]
 	if pkg == nil {
-		return 0, fmt.Errorf("pkg %s", full[:i])
+		return 0, fmt.Errorf("pkg %s", path)
 	}
-	name := full[i+1:]
 	for _, t := range pkg.Types {
 		if t.Name != name {
 			continue
@@ -2298,9 +2295,11 @@ func (c *cg) fieldType(baseType, field string) (string, error) {
 		return "", fmt.Errorf("not ptr")
 	}
 	full := strings.TrimPrefix(baseType, "*")
-	i := strings.LastIndex(full, ".")
-	pkg := c.pkgs[full[:i]]
-	name := full[i+1:]
+	path, name, ok := strings.CutLast(full, ".")
+	pkg := c.pkgs[path]
+	if !ok || pkg == nil {
+		return "", fmt.Errorf("type %s", baseType)
+	}
 	for _, t := range pkg.Types {
 		if t.Name != name {
 			continue
@@ -2345,7 +2344,7 @@ func reachable(p *ir.Program, root string) map[string]bool {
 			continue
 		}
 		live[key] = true
-		pkg := key[:strings.LastIndex(key, ".")]
+		pkg, _, _ := strings.CutLast(key, ".")
 		var walk func(n *ir.Node)
 		walk = func(n *ir.Node) {
 			if n == nil {

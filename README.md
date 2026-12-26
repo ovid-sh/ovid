@@ -15,6 +15,8 @@ Ovid itself (`prog/`, the self-hosted compiler).
 
 ## Quick start
 
+Install the latest stable Go release (minimum 1.27.5) to build the CLI.
+
 ```sh
 go build -o bin/ovid ./cmd/ovid
 bin/ovid init hello && cd hello
@@ -46,7 +48,7 @@ You can pass any platform in the table directly to `--target`. Without `-o`,
 the output is `bin/<module name>` with `.exe` on Windows targets and `.wasm`
 on WASI. Use distinct output paths to keep Linux and macOS builds together.
 
-All targets except `linux/amd64` need Go 1.22+ on the build host's PATH.
+All targets except `linux/amd64` need Go 1.27.5+ on the build host's PATH.
 Ovid translates the checked, lowered program to temporary Go source and
 links the Go runtime into the executable. These builds support arguments,
 stdio, heap allocation (up to 1 GiB of guest address space), basic files,

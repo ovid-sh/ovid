@@ -297,7 +297,7 @@ ovid build [--target platform] [-o out] [--verify-elide] [--verify-timeout MS|D]
   --target linux (default, amd64), windows (amd64), macos (arm64), or wasm
   (wasip1/wasm). Also linux/arm64, windows/arm64, darwin/amd64. An explicit
   target adds target to the receipt. Windows and WASI default to .exe and
-  .wasm suffixes. Except on linux/amd64, builds use Go 1.22+ on PATH, omit
+  .wasm suffixes. Except on linux/amd64, builds use Go 1.27.5+ on PATH, omit
   syscalls and reject --verify-elide. Sockets and fork return ENOSYS.
   Linux amd64 {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
   program can make (reachable from main, plus startup's mmap, exit, write),
