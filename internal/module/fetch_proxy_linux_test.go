@@ -28,10 +28,19 @@ func TestFetchHTTPSProxy(t *testing.T) {
 		}
 		return
 	}
-	for _, curve := range []tls.CurveID{tls.CurveP384, tls.CurveP521} {
-		t.Run(curve.String(), func(t *testing.T) {
+	for _, tc := range []struct{ proxy, origin tls.CurveID }{
+		{tls.X25519, tls.X25519},
+		{tls.CurveP384, tls.X25519},
+		{tls.CurveP521, tls.X25519},
+		{tls.X25519, tls.CurveP384},
+		{tls.CurveP384, tls.CurveP521},
+	} {
+		t.Run(tc.proxy.String()+"_to_"+tc.origin.String(), func(t *testing.T) {
 			proxy := httptest.NewUnstartedServer(nil)
 			proxy.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.proxy == tls.X25519 && r.TLS.HelloRetryRequest {
+					t.Error("proxy did not receive an initial X25519 share")
+				}
 				if r.Method == http.MethodGet {
 					fmt.Fprint(w, "demo")
 					return
@@ -40,9 +49,9 @@ func TestFetchHTTPSProxy(t *testing.T) {
 					http.Error(w, "unexpected CONNECT", 400)
 					return
 				}
-				serveTunneledPackage(t, w, proxy.TLS.Certificates)
+				serveTunneledPackage(t, w, proxy.TLS.Certificates, tc.origin)
 			})
-			proxy.TLS = &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{curve}}
+			proxy.TLS = &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tc.proxy}}
 			proxy.StartTLS()
 			defer proxy.Close()
 			ca := filepath.Join(t.TempDir(), "ca.pem")
@@ -63,7 +72,7 @@ func TestFetchHTTPSProxy(t *testing.T) {
 	}
 }
 
-func serveTunneledPackage(t *testing.T, w http.ResponseWriter, certs []tls.Certificate) {
+func serveTunneledPackage(t *testing.T, w http.ResponseWriter, certs []tls.Certificate, curve tls.CurveID) {
 	t.Helper()
 	conn, rw, err := w.(http.Hijacker).Hijack()
 	if err != nil {
@@ -81,13 +90,17 @@ func serveTunneledPackage(t *testing.T, w http.ResponseWriter, certs []tls.Certi
 	origin := tls.Server(conn, &tls.Config{
 		Certificates:     certs,
 		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
+		CurvePreferences: []tls.CurveID{curve},
 	})
 	if err := origin.Handshake(); err != nil {
-		t.Error(err)
+		// P-384/P-521 origins reject the first, X25519-compatible offer.
+		// The subprocess must still fetch the package on its next attempt.
+		if curve == tls.X25519 {
+			t.Error(err)
+		}
 		return
 	}
-	if origin.ConnectionState().HelloRetryRequest {
+	if curve == tls.X25519 && origin.ConnectionState().HelloRetryRequest {
 		t.Error("missing initial X25519 share")
 	}
 	req, err := http.ReadRequest(bufio.NewReader(origin))
