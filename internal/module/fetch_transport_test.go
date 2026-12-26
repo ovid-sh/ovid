@@ -138,3 +138,23 @@ func TestFetchClassicalGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchProxyRejectsUntrustedCertificate(t *testing.T) {
+	var hellos atomic.Int32
+	proxy := httptest.NewUnstartedServer(nil)
+	proxy.TLS = &tls.Config{
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			hellos.Add(1)
+			return nil, nil
+		},
+	}
+	proxy.StartTLS()
+	defer proxy.Close()
+	conn, err := dialFetchProxy(t.Context(), "tcp", proxy.Listener.Addr().String())
+	if conn != nil {
+		conn.Close()
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok || hellos.Load() != 1 {
+		t.Fatalf("untrusted proxy: %v, handshakes = %d", err, hellos.Load())
+	}
+}
