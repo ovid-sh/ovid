@@ -3,6 +3,7 @@ package guest
 import (
 	"os"
 	"path/filepath"
+	sys "syscall"
 	"testing"
 )
 
@@ -16,5 +17,50 @@ func TestRejectPrivateCreation(t *testing.T) {
 	}
 	if code := syscall(91, 1, 0600, 0, 0, 0, 0); code != -38 {
 		t.Fatalf("chmod: %d", code)
+	}
+}
+
+func TestReadRenamedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	if err := os.Mkdir(old, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "child"), nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := os.Rename(old, filepath.Join(dir, "new")); err != nil {
+		t.Fatal(err)
+	}
+	// Some hosts implement fd_readdir itself by reopening the old path.
+	var buf [8192]byte
+	if _, err := sys.ReadDir(int(f.Fd()), buf[:], 0); err == sys.ENOENT {
+		t.Skip("host fd_readdir cannot enumerate renamed directories")
+	}
+	entries, err := (&descriptor{File: f}).readBatch()
+	if err != nil || len(entries) != 1 || entries[0].name != "child" {
+		t.Fatalf("listing = %v, %v", entries, err)
+	}
+}
+
+func TestReadDirectoryWithoutPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "child"), nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := sys.Open(dir, sys.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := os.NewFile(uintptr(fd), "unrelated")
+	defer f.Close()
+	entries, err := (&descriptor{File: f}).readBatch()
+	if err != nil || len(entries) != 1 || entries[0].name != "child" || entries[0].ino == 0 {
+		t.Fatalf("listing = %v, %v", entries, err)
 	}
 }

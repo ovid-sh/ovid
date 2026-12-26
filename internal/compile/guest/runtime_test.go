@@ -208,3 +208,40 @@ func TestDirectoryBatchSurvivesRemoval(t *testing.T) {
 		t.Fatalf("EOF: %d", n)
 	}
 }
+
+func TestStatFields(t *testing.T) {
+	initImage("", nil, nil)
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("hello"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := openFile(path, 0, 0)
+	if fd < 0 {
+		t.Fatal(fd)
+	}
+	defer syscall(3, fd, 0, 0, 0, 0, 0)
+	p := mapRegion(pageSize)
+	copy(write(p), path+"\x00")
+	a, b := p+2048, p+2304
+	if code := syscall(5, fd, a, 0, 0, 0, 0); code != 0 {
+		t.Fatal(code)
+	}
+	if code := syscall(262, -100, p, b, 0, 0, 0); code != 0 {
+		t.Fatal(code)
+	}
+	for _, off := range []int64{0, 8, 16, 24, 32, 48, 88, 96, 104, 112} {
+		if load64(a+off) != load64(b+off) {
+			t.Errorf("stat mismatch at %d", off)
+		}
+	}
+	if load64(a+8) == 0 || load64(a+16) != 1 || load64(a+48) != 5 || load64(a+72) == 0 || load64(a+104) == 0 {
+		t.Fatalf("bad stat: %x", read(a)[:144])
+	}
+	if load64(a+88) != info.ModTime().Unix() || load64(a+96) != int64(info.ModTime().Nanosecond()) {
+		t.Fatalf("mtime = %d.%09d, want %v", load64(a+88), load64(a+96), info.ModTime())
+	}
+}

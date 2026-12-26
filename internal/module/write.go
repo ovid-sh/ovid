@@ -85,15 +85,21 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		// The staging name is public too. Link publishes the complete
+		// file without replacing a destination created in the meantime.
+		f, err := os.CreateTemp(filepath.Dir(p), ".output.*.ovid-tmp")
 		if err != nil {
 			return err
 		}
+		defer os.Remove(f.Name())
 		_, err = f.Write(src)
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return os.Link(f.Name(), p)
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err

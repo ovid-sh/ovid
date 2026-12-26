@@ -202,6 +202,7 @@ func initImage(ro string, args, env []string) {
 type descriptor struct {
 	*os.File
 	appendMode bool
+	private    bool
 	pending    []dirRecord
 	cookie     uint64
 	offset     int64
@@ -291,6 +292,30 @@ func status(err error) int64 {
 	}
 }
 
+// Linux x86-64 struct stat, independent of host word size and layout.
+type fileStat struct {
+	dev, ino, links, mode, uid, gid, rdev, size, blockSize, blocks int64
+	atime, mtime, ctime                                            [2]int64
+}
+
+func (s fileStat) store(p int64) {
+	clear(write(p)[:144])
+	store64(p, s.dev)
+	store64(p+8, s.ino)
+	store64(p+16, s.links)
+	store32(p+24, s.mode)
+	store32(p+28, s.uid)
+	store32(p+32, s.gid)
+	store64(p+40, s.rdev)
+	store64(p+48, s.size)
+	store64(p+56, s.blockSize)
+	store64(p+64, s.blocks)
+	for i, ts := range [][2]int64{s.atime, s.mtime, s.ctime} {
+		store64(p+72+16*int64(i), ts[0])
+		store64(p+80+16*int64(i), ts[1])
+	}
+}
+
 func statMode(m os.FileMode) int64 {
 	mode := int64(m.Perm())
 	if m&os.ModeSetuid != 0 {
@@ -370,7 +395,7 @@ func openFile(path string, flags, mode int64) int64 {
 	if flags&appendFlag != 0 {
 		host |= os.O_APPEND
 	}
-	opened, err := os.OpenFile(path, host, hostMode(mode))
+	opened, err := openHost(path, host, hostMode(mode))
 	if err != nil {
 		return status(err)
 	}
@@ -386,7 +411,7 @@ func openFile(path string, flags, mode int64) int64 {
 	}
 	fd := nextFD
 	nextFD++
-	files[fd] = &descriptor{File: opened, appendMode: flags&appendFlag != 0}
+	files[fd] = &descriptor{File: opened, private: runtime.GOOS == "windows" && flags&create != 0 && mode&07777 == 0600, appendMode: flags&appendFlag != 0}
 	return fd
 }
 
@@ -447,20 +472,18 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 		delete(files, a)
 		return status(file.Close())
 	case 5, 262:
-		var info os.FileInfo
-		var err error
-		if n == 5 {
-			info, err = file.Stat()
-		} else {
-			info, err = os.Stat(cstr(b))
-			b = c
+		var path string
+		if n == 262 {
+			if a != -100 || d != 0 {
+				return -38
+			}
+			path, b, file = cstr(b), c, nil
 		}
+		st, err := hostStat(file, path)
 		if err != nil {
 			return status(err)
 		}
-		clear(write(b)[:144])
-		store32(b+24, statMode(info.Mode()))
-		store64(b+48, info.Size())
+		st.store(b)
 		return 0
 	case 9: // anonymous mmap
 		if d&32 == 0 {
@@ -489,6 +512,13 @@ func syscall(n, a, b, c, d, e, f int64) int64 {
 		// os.Remove can retry as rmdir, even if the name was replaced.
 		return status(sys.Unlink(cstr(a)))
 	case 91:
+		if runtime.GOOS == "windows" {
+			// Atomic writes retain the protected DACL even for public output.
+			if file.private && (b == 0600 || b == 0644 || b == 0755) {
+				return 0
+			}
+			return -38
+		}
 		if runtime.GOOS == "wasip1" {
 			return -38
 		}

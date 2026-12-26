@@ -45,3 +45,13 @@ func (f *descriptor) readBatch() ([]dirRecord, error) {
 	}
 	return entries, nil
 }
+
+func (s *fileStat) fillStat(st *sys.Stat_t) {
+	s.uid, s.gid = int64(st.Uid), int64(st.Gid)
+	s.rdev, s.blockSize, s.blocks = int64(st.Rdev), int64(st.Blksize), st.Blocks
+	s.atime, s.mtime, s.ctime = statTimes(st)
+}
+
+func timespec(t sys.Timespec) [2]int64 {
+	return [2]int64{int64(t.Sec), int64(t.Nsec)}
+}

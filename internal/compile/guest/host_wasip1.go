@@ -2,10 +2,13 @@ package guest
 
 import (
 	"encoding/binary"
-	"os"
-	"path/filepath"
 	sys "syscall"
+	"unsafe"
 )
+
+//go:wasmimport wasi_snapshot_preview1 path_filestat_get
+//go:noescape
+func pathStat(fd int32, flags uint32, name *byte, length uint32, result unsafe.Pointer) sys.Errno
 
 // Preview 1 fd_readdir can end with a partial record. Resume at the
 // cookie of the last complete record, including skipped dot entries.
@@ -44,14 +47,15 @@ func (f *descriptor) readBatch() ([]dirRecord, error) {
 			// Some Preview 1 hosts, including Node, omit d_ino. Only
 			// those hosts need a separate lookup.
 			if id == 0 {
-				info, err := os.Lstat(filepath.Join(f.Name(), name))
-				if os.IsNotExist(err) {
+				var st sys.Stat_t
+				errno := pathStat(int32(f.Fd()), 0, unsafe.StringData(name), uint32(length), unsafe.Pointer(&st))
+				if errno == sys.ENOENT {
 					continue
 				}
-				if err != nil {
-					return nil, err
+				if errno != 0 {
+					return nil, errno
 				}
-				id = int64(info.Sys().(*sys.Stat_t).Ino)
+				id = int64(st.Ino)
 				if id == 0 {
 					return nil, sys.ENOSYS
 				}
@@ -66,4 +70,10 @@ func (f *descriptor) readBatch() ([]dirRecord, error) {
 		}
 	}
 	return entries, nil
+}
+
+func (s *fileStat) fillStat(st *sys.Stat_t) {
+	s.uid, s.gid, s.rdev, s.blockSize, s.blocks = -1, -1, -1, -1, -1
+	split := func(ns uint64) [2]int64 { return [2]int64{int64(ns / 1e9), int64(ns % 1e9)} }
+	s.atime, s.mtime, s.ctime = split(st.Atime), split(st.Mtime), split(st.Ctime)
 }

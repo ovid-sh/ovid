@@ -27,5 +27,14 @@ func TestWASIWriteGuards(t *testing.T) {
 	if err := ReplaceFile(filepath.Join(dir, "new"), []byte("public"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	if got := read(t, filepath.Join(dir, "new")); got != "public" {
+		t.Fatal(got)
+	}
+	if err := ReplaceFile(filepath.Join(dir, "new"), []byte("changed"), 0755); !os.IsExist(err) {
+		t.Fatalf("second publish: %v", err)
+	}
+	if got := read(t, filepath.Join(dir, "new")); got != "public" {
+		t.Fatal(got)
+	}
 	noTemps(t, dir)
 }

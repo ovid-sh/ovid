@@ -56,6 +56,15 @@ directory reads, clocks and randomness. WASI file access needs preopened
 directories. WASI Preview 1 cannot enforce Unix permission bits, so the
 runtime rejects chmod, file creation modes other than 0666 and directory
 creation modes other than 0777. This includes private temporary files.
+Windows supports 0666 file creation and exclusive write-only 0600
+creation on volumes with persistent ACLs. Private temporary files grant
+access only to the creating user. Atomic writes keep this restriction
+even for 0644 and 0755 output. Other chmod requests return ENOSYS.
+
+Portable `Fstat` and `FstatAt` use the Linux x86-64 layout. Windows and
+WASI report host file identity, link count and timestamps, with -1 for
+unavailable Unix owner, group, device-type and block fields. Windows
+streams without file metadata also use -1 for identity and times.
 Unsupported system calls, including sockets, process creation,
 file mapping and locking, return ENOSYS (38). Runtime traps use Go panics.
 The syscall receipt, `--verify-elide`, `ovid run`, `ovid test` and the
@@ -64,7 +73,8 @@ self-hosted compiler's output remain specific to Linux x86-64.
 To cross-compile the **Ovid CLI itself**, run `./scripts/build-tools.sh` from
 the repository root. It writes the four default builds under
 `bin/<os>-<arch>/`. A WASI-hosted CLI can check modules and emit Linux
-x86-64 binaries to new paths in a writable preopened directory. It refuses
+x86-64 binaries to new paths in a writable preopened directory with hard link
+support. It publishes the completed public file with a link and refuses
 to overwrite existing files, initialize or edit modules, pin packages,
 or write dumps to files. Use `ovid dump` on stdout. Commands that launch
 external tools or programs require a host with process support.

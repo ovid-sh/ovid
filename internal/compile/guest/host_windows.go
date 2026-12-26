@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	sys "syscall"
+	"time"
+	"unsafe"
 )
 
 func hostErrno(code sys.Errno, err error) int64 {
@@ -97,4 +99,54 @@ func (f *descriptor) readBatch() ([]dirRecord, error) {
 			return entries, nil
 		}
 	}
+}
+
+var getFileInfoEx = sys.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
+
+func hostStat(file *descriptor, path string) (fileStat, error) {
+	if file == nil {
+		p, err := sys.UTF16PtrFromString(path)
+		if err != nil {
+			return fileStat{}, err
+		}
+		const readAttributes = 0x80
+		h, err := sys.CreateFile(p, readAttributes, sys.FILE_SHARE_READ|sys.FILE_SHARE_WRITE|sys.FILE_SHARE_DELETE, nil, sys.OPEN_EXISTING, sys.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			return fileStat{}, &os.PathError{Op: "stat", Path: path, Err: err}
+		}
+		file = &descriptor{File: os.NewFile(uintptr(h), path)}
+		defer file.Close()
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return fileStat{}, err
+	}
+	s := fileStat{mode: statMode(info.Mode()), size: info.Size(), uid: -1, gid: -1, rdev: -1, blocks: -1, blockSize: -1}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		s.dev, s.ino, s.links = -1, -1, -1
+		s.atime, s.mtime, s.ctime = [2]int64{-1, -1}, [2]int64{-1, -1}, [2]int64{-1, -1}
+		return s, nil
+	}
+	var id sys.ByHandleFileInformation
+	if err = sys.GetFileInformationByHandle(sys.Handle(file.Fd()), &id); err != nil {
+		return fileStat{}, err
+	}
+	s.dev = int64(id.VolumeSerialNumber)
+	s.ino = int64(id.FileIndexHigh)<<32 | int64(id.FileIndexLow)
+	s.links = int64(id.NumberOfLinks)
+	// FILE_BASIC_INFO includes change time, distinct from creation time.
+	var basic struct {
+		creation, access, write, change sys.Filetime
+		attributes, padding             uint32
+	}
+	ok, _, err := getFileInfoEx.Call(file.Fd(), 0, uintptr(unsafe.Pointer(&basic)), unsafe.Sizeof(basic))
+	if ok == 0 {
+		return fileStat{}, err
+	}
+	split := func(ft sys.Filetime) [2]int64 {
+		t := time.Unix(0, ft.Nanoseconds())
+		return [2]int64{t.Unix(), int64(t.Nanosecond())}
+	}
+	s.atime, s.mtime, s.ctime = split(basic.access), split(basic.write), split(basic.change)
+	return s, nil
 }
