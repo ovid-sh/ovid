@@ -1,10 +1,13 @@
 package module
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
 )
+
+var ErrLockUnsupported = errors.New("module writes require file locking, unavailable on this host")
 
 // DefaultLockTimeout is how long a writer waits for another one to release
 // the module lock before it gives up.
@@ -30,7 +33,7 @@ func LockTimeout() (time.Duration, error) {
 // LockTimeoutError is returned when another process held the lock for the
 // whole wait.
 type LockTimeoutError struct {
-	Path   string // the locked file, ovid.mod
+	Path   string // the manifest or shared marker
 	Waited time.Duration
 }
 

@@ -11,8 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Linux x86-64 is the only target (#13), so only here do the tests run the
-  # binaries they build: the corpus, prog's Ovid tests, and TestSelfHost.
+  # Linux x86-64 runs the native corpus and self-hosting checks.
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -30,7 +29,18 @@ jobs:
           done
       - name: Install Z3
         run: sudo apt-get update && sudo apt-get install -y z3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: ./scripts/build-tools.sh
       - run: go test -count=1 ./...
+      - name: Test module write guards under WASI
+        run: |
+          mkdir -p "$RUNNER_TEMP/guest/tmp"
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/module.wasm" ./internal/module
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/module.wasm" -test.run "^TestWASIWriteGuards$"
+          GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/tool.wasm" ./internal/tool
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/tool.wasm" -test.run "^TestReadOnlyPlanning$"
       # Build time and size of the self-hosted compiler, kept with the run
       # (#11). A shared runner is noisy, so this is a record, not a check;
       # TestSelfHostSize is the check.
@@ -38,7 +48,15 @@ jobs:
           go test ./internal/tool -run '^$' -bench 'Prog$' -benchtime 50x -count 3 | tee bench.txt
           { echo '```'; grep -E '^(cpu|Benchmark)' bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  # Everything that does not execute an emitted binary must pass on a Mac too (#9).
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows|TestReadOnlyPlanning|TestSharedModuleLock)'
+
   macos:
     runs-on: macos-latest
     steps:

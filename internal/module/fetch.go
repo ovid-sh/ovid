@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -384,6 +385,9 @@ func fetchPackage(root string, spec FetchSpec) ([]byte, error) {
 }
 
 func writeCacheAtomic(cachePath string, data []byte) {
+	if runtime.GOOS == "wasip1" {
+		return
+	}
 	dir := filepath.Dir(cachePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return

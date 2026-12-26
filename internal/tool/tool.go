@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -62,7 +63,10 @@ type checked struct {
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
 // cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, w io.Writer) (unlock func(), code int) {
+func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+	if dryRun {
+		return func() {}, ExitOK
+	}
 	if dir == "" {
 		dir = "."
 	}
@@ -77,10 +81,12 @@ func lockModule(dir string, w io.Writer) (unlock func(), code int) {
 	})
 	var te *module.LockTimeoutError
 	switch {
+	case errors.Is(err, module.ErrLockUnsupported):
+		return nil, fail(w, "unsupported_host", err.Error(), "")
 	case errors.As(err, &te):
 		emit(w, map[string]any{"ok": false, "error": "lock_timeout", "message": te.Error() + "; nothing was written",
 			"file": te.Path, "waited_ms": te.Waited.Milliseconds(),
-			"hint": "run the command again; if no other ovid is running, find the holder of the lock (lsof " + te.Path + "). " +
+			"hint": "retry or check for writers on all hosts before removing a stale .ovid-write.lock. " +
 				module.LockTimeoutEnv + "=30s waits longer"})
 		return nil, ExitFail
 	case err != nil:
@@ -480,6 +486,9 @@ func Dump(dir, pkg, out string, w io.Writer) int {
 		return ExitOK
 	}
 	// Written in place, not by rename: out may be a device.
+	if runtime.GOOS == "wasip1" {
+		return fail(w, "write", "WASI cannot guarantee dump file permissions", "omit -o to print the dump")
+	}
 	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fail(w, "write", err.Error(), "")

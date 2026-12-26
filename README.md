@@ -24,6 +24,17 @@ ovid test           # runs TestGreeting
 ovid help           # overview; `ovid help agent` is everything before a first edit
 ```
 
+## Building the CLI for other hosts
+
+To cross-compile the **Ovid CLI itself**, run `./scripts/build-tools.sh` from
+the repository root. It writes the four default builds under
+`bin/<os>-<arch>/`. A WASI-hosted CLI can check modules and emit Linux
+x86-64 binaries to new paths in a writable preopened directory with hard link
+support. It publishes the completed public file with a link and refuses
+to overwrite existing files, initialize or edit modules, pin packages,
+or write dumps to files. Use `ovid dump` on stdout. Commands that launch
+external tools or programs require a host with process support.
+
 ## A module
 
 ```text
