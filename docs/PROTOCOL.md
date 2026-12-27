@@ -467,7 +467,7 @@ move of several decls prints one such receipt per decl, in order, then
 `{"ok":true,"moved":[NAME...],"to":PKG,"written":BOOL}`. Each move is
 planned in memory over the ones before it, and only when every one has
 passed are the files written, together, as one edit's are; `--dry-run`
-touches no file.
+leaves source files unchanged.
 `refs` counts the uses the checker resolved to the declaration, the same
 ones `ovid refs` lists; rename rewrites their name tokens, the declaration's own, and the
 first word of its doc comment when that is the name (`doc` in the receipt),
@@ -478,7 +478,7 @@ spelling in another namespace is never touched.
 
 An edit, rename, or move is planned and checked as one, and anything that
 refuses it (a stale guard, new check errors, a file changed on disk while
-it ran) writes nothing. Writing is the last step and is not atomic across
+it ran) leaves source files unchanged. Writing is the last step and is not atomic across
 files: each file's new text goes to a temp file beside it and is synced,
 which changes no file if it fails (a new package's directory may already
 have been made, and stays, empty: not a package until it holds a `.ov`
@@ -493,12 +493,14 @@ failure can come after some files, or all of them, have their new text:
 - On Windows, replacement keeps a temporary backup of the original.
   If restoration fails or the destination state is uncertain, `recovery_file`
   identifies the affected path outside both lists. Inspect the destination,
-  backup and staging paths in `message` before retrying. If only backup
+  backup and staging paths in `message` and recover the file. Do not replay
+  the original edit. Reread the module and plan only the remaining changes
+  because earlier files may already contain the edits. If only backup
   cleanup failed, the destination is already in `written_files`.
 - A directory sync that failed lists every file in `written_files` and
   none in `unwritten_files`: the new text is in place, and the renames may
   not survive a crash of the machine.
-- Temp files that were not renamed are removed. A process killed between
+- Unused temp files are removed unless needed for recovery. A process killed between
   renames leaves its temp files (`.NAME.*.ovid-tmp`) and the partial
   state, with no receipt.
 
@@ -513,17 +515,20 @@ Commands that edit existing source or pin dependencies hold an exclusive
 module lock for the whole read-plan-check-write. Unix and Windows writers exclusively
 create `.ovid-write.lock` in the module root and remove it on release.
 This requires atomic exclusive creation across all clients sharing that
-directory. Unix also takes a flock on `ovid.mod` for older Unix clients.
-Use updated clients on all hosts for cross-platform coordination. If a
+directory. **All writers must use updated clients, even on Unix alone.**
+Unix also takes a flock on `ovid.mod`, but `fetch --pin` replaces the
+manifest. A legacy writer waiting on the old inode can then acquire its
+lock while another writer holds the new inode and the shared marker. If a
 writer crashes, remove a stale marker only after checking that no writer
 is active on **any** host. A timeout never removes another writer's marker.
 The self-hosted CLI fails immediately on marker contention.
 
-Dry runs plan without a lock or writes and can see concurrent changes.
+Dry runs skip the write lock, leave source files unchanged and can see
+concurrent changes. Loading dependencies may populate `.ovid/cache`.
+An `edit --dry-run --verify` may also update the verification cache.
 Hosts without locking support (including WASI Preview 1) report `load` for
 a missing module and `unsupported_host` for a guarded write to a module.
-A Go CLI
-writer that finds the lock held prints one
+A Go CLI writer that finds the lock held prints one
 `{"fact":"waiting","for":"lock","file":PATH,"timeout_ms":N,"message":TEXT}`
 line and keeps trying for up to 10 s (`OVID_LOCK_TIMEOUT`, a Go duration
 such as `30s`, `500ms`, or `0` for no wait, changes it; a value that does
