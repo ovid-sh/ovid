@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"time"
@@ -187,7 +188,7 @@ func touchedFuncs(nm *module.Module, sps []*splice) []verifyTarget {
 	return targets
 }
 
-func verifyEdit(w io.Writer, nm *module.Module, sps []*splice, o EditOpts) (map[string]any, int) {
+func verifyEdit(ctx context.Context, w io.Writer, nm *module.Module, sps []*splice, o EditOpts) (map[string]any, int) {
 	ms, err := verify.ExtractModuleSpecs(nm)
 	if err != nil {
 		return nil, fail(w, "spec", err.Error()+"; nothing was written", "check @requires, @ensures, @invariant, and @assert comment syntax")
@@ -198,7 +199,10 @@ func verifyEdit(w io.Writer, nm *module.Module, sps []*splice, o EditOpts) (map[
 	}
 	targets := touchedFuncs(nm, sps)
 	vOpts := verify.Options{Z3Path: z3Path, TimeoutMS: o.VerifyTimeoutMS}
-	results, err := verify.VerifyFuncs(nm, ms, targets, vOpts)
+	results, err := verify.VerifyFuncsContext(ctx, nm, ms, targets, vOpts)
+	if ctx.Err() != nil {
+		return nil, fail(w, "canceled", ctx.Err().Error(), "")
+	}
 	if err != nil {
 		return nil, fail(w, "verify", err.Error()+"; nothing was written", "")
 	}

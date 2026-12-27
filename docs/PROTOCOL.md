@@ -518,8 +518,9 @@ is active on **any** host. A timeout never removes another writer's marker.
 The self-hosted CLI fails immediately on marker contention.
 
 For guarded writes the Go CLI handles Ctrl-C and SIGTERM cooperatively.
-It cancels lock waits and downloads, and checks for cancellation before
-publishing files. Once publication begins, it finishes the batch under
+It cancels lock waits and downloads, stops active `edit --verify` Z3 workers,
+and checks for cancellation before publishing files. It waits for all
+workers to exit before releasing the marker. Once publication begins, it finishes the batch under
 the lock and reports the actual result. A forced kill or crash can still
 require manual marker removal.
 
