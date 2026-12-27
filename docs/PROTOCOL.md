@@ -190,6 +190,7 @@ below. Codes:
 | `usage` | bad flags or arguments (exit 64) | |
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
+| `unsupported_host` | the host cannot protect staged build output | |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the locked `ovid.mod`), `waited_ms` |
 | `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (the files not replaced: one that existed keeps its old text, one the edit would create is still absent) |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |

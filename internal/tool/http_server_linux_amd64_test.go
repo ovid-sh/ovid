@@ -47,6 +47,26 @@ func handle(io *ovid/io.Cap, req *ovid/http.Request, res *ovid/http.Response) i6
   return 0
 }
 
+// This fixture closes each connection after one request. Format discards
+// handler headers on errors, so add the connection policy after the status line.
+func writeResponse(io *ovid/io.Cap, conn *ovid/io.Conn, msg *ovid/mem.Buf) i64 {
+  var i i64 = 0
+  while i < msg.len && load8(msg.data + i) != 10 {
+    i = i + 1
+  }
+  if i == msg.len {
+    return 1
+  }
+  i = i + 1
+  var header bytes = "Connection: close\r\n"
+  var out *ovid/mem.Buf = ovid/mem.New(io, msg.len + len(header))
+  ovid/mem.WBytesN(io, out, msg.data, i)
+  ovid/mem.WBytes(io, out, header)
+  ovid/mem.WBytesN(io, out, msg.data + i, msg.len - i)
+  var _, we i64 = ovid/io.ConnWrite(io, conn, ovid/mem.Bytes(out), 5000)
+  return we
+}
+
 func main(io *ovid/io.Cap) i64 {
   var l *ovid/io.Listener, le i64 = ovid/io.ListenTCP4(io, ovid/io.IPv4(127, 0, 0, 1), 0, 64)
   if le != 0 {
@@ -71,7 +91,7 @@ func main(io *ovid/io.Cap) i64 {
         if ovid/http.Err(req) == 0 {
           rc = handle(io, req, res)
         }
-        ovid/http.WriteConn(io, conn, req, res, rc, 5000)
+        writeResponse(io, conn, ovid/http.Format(io, req, res, rc))
       }
       ovid/io.ConnClose(conn)
     }
@@ -142,6 +162,10 @@ func TestHTTPServerEndToEnd(t *testing.T) {
 			t.Fatalf("GET /ext/greet.ov: status=%d body=%q", resp.StatusCode, body)
 		}
 
+		if !resp.Close {
+			t.Error("GET /ext/greet.ov: missing Connection: close")
+		}
+
 		postResp, err := hc.Post(baseURL+"/echo", "text/plain", strings.NewReader("hello-tcp"))
 		if err != nil {
 			t.Fatal(err)
@@ -170,6 +194,11 @@ func TestHTTPServerEndToEnd(t *testing.T) {
 			t.Fatalf("GET /fail: status=%d, want 500", r500.StatusCode)
 		}
 
+		// net/http records Connection: close in Response.Close.
+		if !r500.Close {
+			t.Error("GET /fail: missing Connection: close")
+		}
+
 		conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+port, 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -179,6 +208,9 @@ func TestHTTPServerEndToEnd(t *testing.T) {
 		raw, _ := io.ReadAll(conn)
 		if !strings.HasPrefix(string(raw), "HTTP/1.1 400 ") {
 			t.Fatalf("raw bad request: got %q, want 400", raw)
+		}
+		if !bytes.Contains(raw, []byte("\r\nConnection: close\r\n")) {
+			t.Errorf("bad request: missing Connection: close in %q", raw)
 		}
 	})
 
