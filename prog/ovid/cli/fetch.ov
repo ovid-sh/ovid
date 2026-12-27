@@ -57,6 +57,18 @@ func LockWriter(io *ovid/io.Cap, modPath bytes, path bytes) (*ovid/io.File, i64)
   return lf, e
 }
 
+func UnlockWriter(io *ovid/io.Cap, lf *ovid/io.File, path bytes, rc i64) i64 {
+  var e i64 = ovid/io.Unlink(io, path)
+  // Closing the manifest releases its flock.
+  ovid/io.Close(lf)
+  if e != 0 {
+    var b *ovid/mem.Buf = ovid/parse.Msg(io, path)
+    ovid/mem.WBytes(io, b, " removal failed. Changes may be committed. Do not replay.")
+    return Fail(io, "lock_cleanup", bytes(b.data, b.len))
+  }
+  return rc
+}
+
 func fetchJoin(io *ovid/io.Cap, a bytes, b bytes) bytes {
   var p i64 = Join(io, a, b)
   return bytes(p, ovid/io.CLen(p))
@@ -417,8 +429,5 @@ func CmdFetch(io *ovid/io.Cap) i64 {
   } else {
     rc = runFetchLocked(io, a, cur, latestMod)
   }
-  ovid/io.Unlink(io, marker)
-  // Closing the manifest releases its flock.
-  ovid/io.Close(lf)
-  return rc
+  return UnlockWriter(io, lf, marker, rc)
 }
