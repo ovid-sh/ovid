@@ -23,7 +23,7 @@ func Fetch(dir string, o FetchOpts, w io.Writer) int {
 		return ExitUsage
 	}
 	if o.Pin {
-		unlock, code := lockModule(dir, w)
+		unlock, code := lockModule(dir, false, w)
 		if unlock == nil {
 			return code
 		}

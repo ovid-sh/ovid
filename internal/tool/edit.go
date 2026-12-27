@@ -252,7 +252,7 @@ func EditOne(dir string, op EditOp, textFrom string, o EditOpts, w io.Writer) in
 }
 
 func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, o.DryRun, w)
 	if unlock == nil {
 		return code
 	}

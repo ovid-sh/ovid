@@ -20,6 +20,9 @@ import (
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
+	if runtime.GOOS == "wasip1" || runtime.GOOS == "windows" {
+		return nil, os.ErrPermission
+	}
 	var paths []string
 	for p := range files {
 		paths = append(paths, p)
@@ -71,8 +74,33 @@ var (
 // file that can be made again, like a build's output, where WriteFiles is
 // for source. Mode 0 means what it does to WriteFiles.
 func ReplaceFile(p string, src []byte, mode os.FileMode) error {
+	if runtime.GOOS == "wasip1" {
+		// Preview 1 has no chmod. Only allow new, public build artifacts,
+		// never source replacement or a supposedly private temp file.
+		if mode != 0755 {
+			return os.ErrPermission
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			return err
+		}
+		// The staging name is public too. Link publishes the complete
+		// file without replacing a destination created in the meantime.
+		f, err := os.CreateTemp(filepath.Dir(p), ".output.*.ovid-tmp")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, err = f.Write(src)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		return os.Link(f.Name(), p)
+	}
 	// Refuse staging where Unix mode bits cannot protect the temporary file.
-	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" {
+	if runtime.GOOS == "windows" {
 		return os.ErrPermission
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

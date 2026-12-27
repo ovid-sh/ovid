@@ -20,7 +20,7 @@ import (
 // files gain the imports they now need. Like rename, it refuses a change
 // that adds check errors.
 func Move(dir, q, to, file string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, dryRun, w)
 	if unlock == nil {
 		return code
 	}
@@ -376,7 +376,7 @@ func pkgsUsed(l *module.Loc) []string {
 // files they changed written, together, by one module.WriteFiles. A dry
 // run writes nothing at all.
 func MoveMany(dir string, qs []string, to, file string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, dryRun, w)
 	if unlock == nil {
 		return code
 	}

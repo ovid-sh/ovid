@@ -432,7 +432,7 @@ ovid move <id|name>... <pkg> [--file pkg/x.ov] [--dry-run]
   needed; requalifies every use and adds the imports files now need.
   Refuses changes that add check errors. Several names move in order, all or
   none: each move is planned in memory over the ones before it, and only
-  when all pass are the files written, together; --dry-run writes nothing.
+  when all pass are the files written, together; --dry-run leaves source unchanged.
   One receipt per name, then {"ok":true,"moved":[...],"to","written"}.
 ovid init <dir> [--name N]   writes ovid.mod, <N>/main.ov, <N>/main_test.ov
 ovid dump [--pkg P] [-o file]
@@ -515,8 +515,9 @@ writes it anyway (one step of a change that spans several edits).
 --verify also runs ovid verify (Z3) on touched functions and their direct
 callers, refusing to write if verification fails (--verify-timeout sets
 the per-VC solver timeout, --z3 picks the z3 binary).
---dry-run applies in memory and reports, without writing; it fails
-(ok:false, exit 1) if the change would add errors.
+--dry-run leaves source files unchanged and fails (ok:false, exit 1)
+if the change would add errors. Loading may populate .ovid/cache and
+--verify may update the verification cache even during a dry run.
 Writers (edit, rename, move) take a lock on ovid.mod. If another holds it,
 one {"fact":"waiting","for":"lock"} line is printed, and after 10s
 (OVID_LOCK_TIMEOUT=30s, 500ms, 0 changes it) the command fails with

@@ -190,6 +190,7 @@ below. Codes:
 | `usage` | bad flags or arguments (exit 64) | |
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
+| `unsupported_host` | the module exists but this host cannot lock it for writing | |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the locked `ovid.mod`), `waited_ms` |
 | `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (the files not replaced: one that existed keeps its old text, one the edit would create is still absent) |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
@@ -458,7 +459,7 @@ move of several decls prints one such receipt per decl, in order, then
 `{"ok":true,"moved":[NAME...],"to":PKG,"written":BOOL}`. Each move is
 planned in memory over the ones before it, and only when every one has
 passed are the files written, together, as one edit's are; `--dry-run`
-touches no file.
+leaves source files unchanged.
 `refs` counts the uses the checker resolved to the declaration, the same
 ones `ovid refs` lists; rename rewrites their name tokens, the declaration's own, and the
 first word of its doc comment when that is the name (`doc` in the receipt),
@@ -469,7 +470,7 @@ spelling in another namespace is never touched.
 
 An edit, rename, or move is planned and checked as one, and anything that
 refuses it (a stale guard, new check errors, a file changed on disk while
-it ran) writes nothing. Writing is the last step and is not atomic across
+it ran) leaves source files unchanged. Writing is the last step and is not atomic across
 files: each file's new text goes to a temp file beside it and is synced,
 which changes no file if it fails (a new package's directory may already
 have been made, and stays, empty: not a package until it holds a `.ov`
@@ -495,7 +496,13 @@ the rest from what is there, with fresh ids and hashes.
 
 ## Concurrency
 
-Every command that writes takes an exclusive lock on `ovid.mod` (flock, on
+Dry runs skip the write lock, leave source files unchanged and can see
+concurrent changes. Loading dependencies may populate `.ovid/cache`.
+An `edit --dry-run --verify` may also update the verification cache.
+Hosts without locking support (including WASI Preview 1) report `load` for
+a missing module and `unsupported_host` for a guarded write to a module.
+
+Commands that edit source or pin dependencies take an exclusive lock on `ovid.mod` (flock, on
 Unix) for the whole read-plan-check-write, so writers are serialized. A
 writer that finds the lock held prints one
 `{"fact":"waiting","for":"lock","file":PATH,"timeout_ms":N,"message":TEXT}`
