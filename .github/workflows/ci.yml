@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: go test ./internal/tool -run '^TestReadOnlyPlanning$'
+      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows|TestReadOnlyPlanning)'
 
   macos:
     runs-on: macos-latest

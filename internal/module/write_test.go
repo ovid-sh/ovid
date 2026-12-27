@@ -69,13 +69,14 @@ func TestWriteFilesFailsBeforePublishing(t *testing.T) {
 func TestWriteFilesFailsAtTheSecondRename(t *testing.T) {
 	a, b, files := writeFixture(t)
 	n := 0
+	oldRename := renameFile
 	renameFile = func(from, to string) error {
 		if n++; n == 2 {
 			return errors.New("injected")
 		}
 		return os.Rename(from, to)
 	}
-	t.Cleanup(func() { renameFile = os.Rename })
+	t.Cleanup(func() { renameFile = oldRename })
 	done, err := WriteFiles(files, 0)
 	if err == nil || !reflect.DeepEqual(done, []string{a}) {
 		t.Fatalf("done %v, err %v", done, err)

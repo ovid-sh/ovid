@@ -525,7 +525,8 @@ lock_timeout, writing nothing.
 Writing the files is the last step and is not atomic across files: they
 are renamed into place one by one. A "write" failure lists written_files
 (new text) and unwritten_files (an existing file's old text, or a new
-file still absent). Do not replay the edit: read the module again (its
+file still absent). If recovery_file is present, inspect the paths in
+message and recover that file. Do not replay the edit. Read the module again (its
 revision, outline, show) and plan the rest from what is there, since an
 insert or append that reached its file would land twice.
 `
