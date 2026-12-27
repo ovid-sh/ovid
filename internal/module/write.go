@@ -2,6 +2,7 @@ package module
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,7 +88,7 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		// Preview 1 has no chmod. Only allow new, public build artifacts,
 		// never source replacement or a supposedly private temp file.
 		if mode != 0755 {
-			return os.ErrPermission
+			return fmt.Errorf("protected output staging is unsupported on %s: %w", runtime.GOOS, os.ErrPermission)
 		}
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			return err
