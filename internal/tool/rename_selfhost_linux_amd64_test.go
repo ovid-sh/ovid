@@ -108,7 +108,7 @@ func main() i64 { return Alpha() }
 		if err := os.WriteFile(marker, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command(self, "rename", "Alpha", "Beta", dir, "--std", "../../std").CombinedOutput(); err == nil || lastJSONObj(t, out)["error"] != "lock" {
+		if out, err := exec.Command(self, "rename", "Alpha", "Beta", dir, "--std", "../../std").CombinedOutput(); err == nil || lastJSONObj(t, out)["error"] != "lock" || !strings.Contains(string(out), ".ovid-write.lock exists") {
 			t.Fatalf("ignored shared marker: %s", out)
 		}
 		out, err := exec.Command(self, "rename", "Alpha", "Beta", dir, "--dry-run", "--std", "../../std").CombinedOutput()

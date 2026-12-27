@@ -18,6 +18,7 @@ import (
 
 	"ovid/internal/check"
 	"ovid/internal/compile"
+	"ovid/internal/hostfs"
 	"ovid/internal/ir"
 	"ovid/internal/module"
 	"ovid/internal/verify"
@@ -338,7 +339,7 @@ func RunWith(dir string, args []string, o RunOpts, w io.Writer) int {
 	exe, marks := out.Bin, out.Marks
 	// A missing temporary directory is not fatal yet: stage may still hold
 	// the program in memory.
-	tmpd, terr := os.MkdirTemp("", "ovid-run-")
+	tmpd, terr := hostfs.BuildDir()
 	if terr == nil {
 		defer os.RemoveAll(tmpd)
 	}
