@@ -153,12 +153,22 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 	if err != nil {
 		return nil, err
 	}
-	m := &Module{Root: root, Std: map[string]bool{}, noTests: noTests}
 	modSrc, err := os.ReadFile(filepath.Join(root, "ovid.mod"))
 	if err != nil {
 		return nil, err
 	}
-	m.modSrc = modSrc
+	return parseModule(root, modSrc, noTests, nil, overlay)
+}
+
+// WithOverlay reparses the loaded manifest and local sources with the edits
+// applied. Files added, changed or removed on disk cannot affect the check.
+// The source bytes are retained even after Release.
+func (m *Module) WithOverlay(overlay map[string][]byte) (*Module, error) {
+	return parseModule(m.Root, m.modSrc, m.noTests, m, overlay)
+}
+
+func parseModule(root string, modSrc []byte, noTests bool, snapshot *Module, overlay map[string][]byte) (*Module, error) {
+	m := &Module{Root: root, Std: map[string]bool{}, noTests: noTests, modSrc: modSrc}
 	fetches := map[string]FetchSpec{}
 	for _, ln := range strings.Split(string(modSrc), "\n") {
 		f := strings.Fields(ln)
@@ -198,9 +208,7 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 	m.Prog = &ir.Program{Module: m.Name, Entry: m.Entry}
 
 	byPkg := map[string][]*File{}
-	seenAbs := map[string]bool{}
 	addFile := func(p string, src []byte) {
-		seenAbs[p] = true
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
 		pkg := path.Dir(rel)
@@ -209,22 +217,32 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 		}
 		byPkg[pkg] = append(byPkg[pkg], &File{Path: rel, Abs: p, Src: src})
 	}
-	err = walkSources(root, noTests, func(p string) error {
-		src, ok := overlay[p]
-		if !ok {
-			var err error
-			if src, err = os.ReadFile(p); err != nil {
-				return err
+	if snapshot != nil {
+		for _, f := range snapshot.Files {
+			if f.Abs != "" {
+				if _, replaced := overlay[f.Abs]; !replaced {
+					addFile(f.Abs, f.Src)
+				}
 			}
 		}
-		addFile(p, src)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	} else {
+		err := walkSources(root, noTests, func(p string) error {
+			if _, replaced := overlay[p]; replaced {
+				return nil
+			}
+			src, err := os.ReadFile(p)
+			if err == nil {
+				addFile(p, src)
+			}
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	for p, src := range overlay {
-		if !seenAbs[p] && strings.HasSuffix(p, ".ov") && strings.HasPrefix(p, root+string(filepath.Separator)) {
+		rel, err := filepath.Rel(root, p)
+		if err == nil && filepath.IsLocal(rel) && strings.HasSuffix(p, ".ov") {
 			addFile(p, src)
 		}
 	}

@@ -298,7 +298,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 	case o.AllowBroken:
 		guard = guardNone
 	}
-	p, code := planSplices(w, dir, m, nil, sps, req.Ops, guard, o.Show, nil)
+	p, code := planSplices(w, m, sps, req.Ops, guard, o.Show, nil)
 	if p == nil {
 		return code
 	}
@@ -322,8 +322,8 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 }
 
 // applySplices applies text splices, reparses, checks, and writes.
-func applySplices(w io.Writer, dir string, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
-	p, code := planSplices(w, dir, m, nil, sps, ops, guard, show, extra)
+func applySplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
+	p, code := planSplices(w, m, sps, ops, guard, show, extra)
 	if p == nil {
 		return code
 	}
@@ -423,10 +423,8 @@ func writeFailure(m *module.Module, paths, done []string, err error) map[string]
 }
 
 // planSplices applies splices to m's sources in memory, reparses, and
-// checks the result. base holds the files earlier steps changed in memory
-// (m was loaded over it); the new module is loaded over base and this
-// step's changes. On failure it writes why and returns a nil plan.
-func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]byte, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
+// checks the result against the same snapshot, even during lock-free previews.
+func planSplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
 	loaded := map[string][]byte{}
 	for _, f := range m.Files {
 		if f.Abs != "" {
@@ -449,7 +447,18 @@ func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]by
 		}
 		// Splice the bytes the plan was made from, not a fresh read.
 		old, known := loaded[abs]
-		if !list[0].isNew && !known {
+		if list[0].isNew {
+			// A snapshot miss may be a directory, a dangling symlink, or
+			// a different spelling of a file on a case-insensitive volume.
+			if _, err := os.Lstat(abs); err == nil {
+				return nil, fail(w, "read", abs+" already exists outside the loaded sources", "choose a new .ov path or use the exact name of a loaded file")
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, fail(w, "read", err.Error(), "")
+			}
+			if !strings.HasSuffix(abs, ".ov") {
+				return nil, fail(w, "bad_edit", "new source files must end in .ov", "")
+			}
+		} else if !known {
 			return nil, fail(w, "read", abs+" is not a file of this module", "")
 		}
 		var out []byte
@@ -488,18 +497,11 @@ func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]by
 	}
 	// Of the first check only its diagnostics are needed from here on; let
 	// its result and the tree go before the next module is built, or an
-	// edit costs two modules' memory at its peak. What follows needs only
-	// m's root and sps, loaded, and overlay.
+	// edit costs two modules' memory at its peak. Release retains the
+	// manifest and source bytes needed by WithOverlay.
 	before := runCheck(m).diags
 	m.Release()
-	full := map[string][]byte{}
-	for k, v := range base {
-		full[k] = v
-	}
-	for k, v := range overlay {
-		full[k] = v
-	}
-	nm, err := module.LoadOverlay(dir, full)
+	nm, err := m.WithOverlay(overlay)
 	if err != nil {
 		return nil, fail(w, "load", err.Error(), "")
 	}

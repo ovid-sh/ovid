@@ -135,3 +135,17 @@ func TestStoreStmts(t *testing.T) {
 		}
 	}
 }
+
+// WASI commonly mounts the module directly at /.
+func TestOverlayAtVolumeRoot(t *testing.T) {
+	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	m := &Module{Root: root, modSrc: []byte("module demo\nentry demo\n")}
+	file := filepath.Join(root, "demo", "new.ov")
+	after, err := m.WithOverlay(map[string][]byte{file: []byte("package demo\nfunc Sum() i64 { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Files) != 1 || after.Files[0].Abs != file {
+		t.Fatalf("missing overlay %s", file)
+	}
+}
