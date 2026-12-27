@@ -5,6 +5,7 @@ package module
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -140,15 +141,20 @@ func Load(dir string) (*Module, error) { return LoadOverlay(dir, nil) }
 
 // LoadBuild is Load without the module's _test.ov files: the program that
 // build and run compile, so an error in a test cannot stop them.
-func LoadBuild(dir string) (*Module, error) { return load(dir, nil, true) }
+func LoadBuild(dir string) (*Module, error) { return load(context.Background(), dir, nil, true) }
 
 // LoadOverlay is Load with some files replaced by in-memory contents, keyed
 // by absolute path. Overlay files that do not exist on disk are added.
 func LoadOverlay(dir string, overlay map[string][]byte) (*Module, error) {
-	return load(dir, overlay, false)
+	return LoadOverlayContext(context.Background(), dir, overlay)
 }
 
-func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) {
+// LoadOverlayContext lets writers cancel dependency downloads during planning.
+func LoadOverlayContext(ctx context.Context, dir string, overlay map[string][]byte) (*Module, error) {
+	return load(ctx, dir, overlay, false)
+}
+
+func load(ctx context.Context, dir string, overlay map[string][]byte, noTests bool) (*Module, error) {
 	root, err := Find(dir)
 	if err != nil {
 		return nil, err
@@ -261,7 +267,7 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 		sort.Strings(need)
 		for _, pk := range need {
 			if spec, ok := fetches[pk]; ok {
-				src, err := fetchPackage(root, spec)
+				src, _, _, err := ResolveFetchContext(ctx, root, spec, false)
 				if err != nil {
 					return nil, err
 				}
@@ -364,7 +370,7 @@ func (m *Module) Reload() (*Module, error) {
 	} else if root != m.Root {
 		return nil, fmt.Errorf("%s is no longer a module: its ovid.mod is gone", m.Root)
 	}
-	return load(m.Root, nil, m.noTests)
+	return load(context.Background(), m.Root, nil, m.noTests)
 }
 
 func exists(p string) bool {

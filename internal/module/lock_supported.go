@@ -3,15 +3,16 @@
 package module
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-// LockWait serializes writers across hosts by exclusively creating the same
+// LockWaitContext serializes writers across hosts by exclusively creating the same
 // name, independent of the inode replaced by fetch --pin. Never steal a
 // possibly live marker on timeout.
-func LockWait(dir string, timeout time.Duration, waiting func(string)) (func(), error) {
+func LockWaitContext(ctx context.Context, dir string, timeout time.Duration, waiting func(string)) (func() error, error) {
 	root, err := Find(dir)
 	if err != nil {
 		return nil, err
@@ -21,6 +22,9 @@ func LockWait(dir string, timeout time.Duration, waiting func(string)) (func(), 
 	start := time.Now()
 	pause := time.Millisecond
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		path := manifest
 		release, err := tryManifestLock(manifest)
 		if err != nil {
@@ -31,7 +35,10 @@ func LockWait(dir string, timeout time.Duration, waiting func(string)) (func(), 
 			f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 			if err == nil {
 				f.Close()
-				return func() { os.Remove(marker); release() }, nil
+				return func() error {
+					defer release()
+					return os.Remove(marker)
+				}, nil
 			}
 			release()
 			if !os.IsExist(err) {
@@ -46,7 +53,11 @@ func LockWait(dir string, timeout time.Duration, waiting func(string)) (func(), 
 			waiting(path)
 			waiting = nil
 		}
-		time.Sleep(min(pause, timeout-waited))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(pause, timeout-waited)):
+		}
 		pause = min(2*pause, 50*time.Millisecond)
 	}
 }

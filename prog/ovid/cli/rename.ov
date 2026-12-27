@@ -478,8 +478,5 @@ func CmdRename(io *ovid/io.Cap) i64 {
     return 1
   }
   var rc i64 = DoRename(io, a, to)
-  ovid/io.Unlink(io, marker)
-  // Closing the manifest releases its flock.
-  ovid/io.Close(lf)
-  return rc
+  return UnlockWriter(io, lf, marker, rc)
 }

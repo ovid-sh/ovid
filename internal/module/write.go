@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,6 +24,12 @@ import (
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
+	return WriteFilesContext(context.Background(), files, mode)
+}
+
+// WriteFilesContext allows cancellation up to publication. Finish an active
+// rename batch under the lock to avoid introducing a partial write on Ctrl-C.
+func WriteFilesContext(ctx context.Context, files map[string][]byte, mode os.FileMode) (written []string, err error) {
 	if runtime.GOOS == "wasip1" {
 		return nil, os.ErrPermission
 	}
@@ -38,6 +45,9 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 		}
 	}()
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return nil, err
 		}
@@ -46,6 +56,9 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 			return nil, err
 		}
 		tmps[p] = t
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	dirs := map[string]bool{}
 	for _, p := range paths {
