@@ -2,6 +2,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -252,15 +253,15 @@ func EditOne(dir string, op EditOp, textFrom string, o EditOpts, w io.Writer) in
 	return runEdit(dir, &EditReq{Ops: []EditOp{op}}, o, w)
 }
 
-func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
-	unlock, code := lockModule(dir, o.DryRun, w)
-	if unlock == nil {
+func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
+	writer, code := lockModule(dir, o.DryRun, w)
+	if writer == nil {
 		return code
 	}
-	defer unlock()
-	m, err := load(dir)
-	if err != nil {
-		return fail(w, "load", err.Error(), "")
+	defer writer.finish(w, &exit)
+	m, code := loadForWrite(writer.ctx, dir, nil, w)
+	if m == nil {
+		return code
 	}
 	if o.Revision != "" {
 		if req.Revision != "" && req.Revision != o.Revision {
@@ -299,7 +300,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 	case o.AllowBroken:
 		guard = guardNone
 	}
-	p, code := planSplices(w, dir, m, nil, sps, req.Ops, guard, o.Show, nil)
+	p, code := planSplices(writer.ctx, w, dir, m, nil, sps, req.Ops, guard, o.Show, nil)
 	if p == nil {
 		return code
 	}
@@ -315,7 +316,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 		p.res["verify"] = vsummary
 	}
 	if !o.DryRun {
-		if code := commitFiles(w, p.m, p.loaded, p.overlay); code != ExitOK {
+		if code := commitFiles(writer.ctx, w, p.m, p.loaded, p.overlay); code != ExitOK {
 			return code
 		}
 	}
@@ -323,13 +324,13 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 }
 
 // applySplices applies text splices, reparses, checks, and writes.
-func applySplices(w io.Writer, dir string, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
-	p, code := planSplices(w, dir, m, nil, sps, ops, guard, show, extra)
+func applySplices(ctx context.Context, w io.Writer, dir string, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
+	p, code := planSplices(ctx, w, dir, m, nil, sps, ops, guard, show, extra)
 	if p == nil {
 		return code
 	}
 	if !dryRun {
-		if code := commitFiles(w, p.m, p.loaded, p.overlay); code != ExitOK {
+		if code := commitFiles(ctx, w, p.m, p.loaded, p.overlay); code != ExitOK {
 			return code
 		}
 	}
@@ -371,7 +372,7 @@ func (p *planned) emit(w io.Writer, dryRun bool) int {
 // since loaded (the source the plan was made from) was read. A file loaded
 // does not have is one the plan creates, so it must not exist yet. It
 // returns ExitOK, or writes why not and returns the exit code.
-func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte) int {
+func commitFiles(ctx context.Context, w io.Writer, m *module.Module, loaded, files map[string][]byte) int {
 	// Ovid writers are serialized by the module lock; this catches an
 	// editor or script that changed a file while the edit was planned.
 	var paths []string
@@ -395,7 +396,10 @@ func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte)
 			return ExitStale
 		}
 	}
-	if done, err := module.WriteFiles(files, 0); err != nil {
+	if done, err := module.WriteFilesContext(ctx, files, 0); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fail(w, "canceled", err.Error(), "")
+		}
 		emit(w, writeFailure(m, paths, done, err))
 		return ExitFail
 	}
@@ -432,7 +436,7 @@ func writeFailure(m *module.Module, paths, done []string, err error) map[string]
 // checks the result. base holds the files earlier steps changed in memory
 // (m was loaded over it); the new module is loaded over base and this
 // step's changes. On failure it writes why and returns a nil plan.
-func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]byte, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
+func planSplices(ctx context.Context, w io.Writer, dir string, m *module.Module, base map[string][]byte, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
 	loaded := map[string][]byte{}
 	for _, f := range m.Files {
 		if f.Abs != "" {
@@ -505,9 +509,9 @@ func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]by
 	for k, v := range overlay {
 		full[k] = v
 	}
-	nm, err := module.LoadOverlay(dir, full)
-	if err != nil {
-		return nil, fail(w, "load", err.Error(), "")
+	nm, code := loadForWrite(ctx, dir, full, w)
+	if nm == nil {
+		return nil, code
 	}
 	after := runCheck(nm)
 	added := newDiags(before, after.diags)
