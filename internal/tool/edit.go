@@ -309,7 +309,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
 			p.after.writeDiags(w)
 			return fail(w, "verify", "cannot verify a module with check errors; nothing was written", "fix the check errors or drop --verify")
 		}
-		vsummary, code := verifyEdit(w, p.after.m, sps, o)
+		vsummary, code := verifyEdit(writer.ctx, w, p.after.m, sps, o)
 		if code != ExitOK {
 			return code
 		}

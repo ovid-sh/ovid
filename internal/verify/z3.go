@@ -3,6 +3,7 @@ package verify
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"ovid/internal/ir"
@@ -140,6 +140,15 @@ type verifyJob struct {
 // VerifyFuncs verifies all targets (using serial VCGen, optional on-disk cache,
 // and a bounded pool of persistent Z3 workers), preserving targets order.
 func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts Options) ([]FuncResult, error) {
+	return VerifyFuncsContext(context.Background(), m, ms, targets, opts)
+}
+
+// VerifyFuncsContext waits for every solver to exit before returning, including
+// on cancellation. Callers can then safely release the module write lock.
+func VerifyFuncsContext(ctx context.Context, m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts Options) ([]FuncResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -151,6 +160,9 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 	results := make([]FuncResult, len(targets))
 	var needZ3 []verifyJob
 	for i, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		t0 := time.Now()
 		plan := buildFuncPlan(m, ms, t.Pkg, t.Fn)
 		if plan.skipReason != "" {
@@ -197,6 +209,9 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 
 	var queue []verifyJob
 	for _, job := range needZ3 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if cacheEnabled {
 			job.cacheKey = planCacheKey(z3ID, timeoutMS, job.plan)
 			if cr, hit := loadCacheEntry(cacheDir, job.cacheKey); hit {
@@ -239,42 +254,35 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 	}
 	close(ch)
 
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-		failed   atomic.Bool
-	)
-	setErr := func(e error) {
-		if e == nil {
-			return
-		}
-		failed.Store(true)
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = e
-		}
-		errMu.Unlock()
-	}
+	workers, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
 
 	for wi := 0; wi < nWorkers; wi++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			zw, err := startZ3Worker(z3Path, timeoutMS)
+			zw, err := startZ3Worker(workers, z3Path, timeoutMS)
 			if err != nil {
-				setErr(err)
+				cancel(err)
 				return
 			}
 			var workerErr error
 			defer func() {
-				if cerr := zw.close(workerErr != nil); cerr != nil && workerErr == nil {
-					setErr(cerr)
+				cerr := zw.close(workerErr != nil)
+				if workerErr != nil {
+					// Wait joins the stderr copier before we read its buffer.
+					if zw.stderr.Len() > 0 {
+						workerErr = fmt.Errorf("%w (%s)", workerErr, zw.stderr.String())
+					}
+					cancel(workerErr)
+				} else if cerr != nil {
+					cancel(cerr)
 				}
 			}()
 			first := true
 			for job := range ch {
-				if failed.Load() {
+				if workers.Err() != nil {
 					return
 				}
 				jt0 := time.Now()
@@ -282,7 +290,6 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 				first = false
 				if err != nil {
 					workerErr = err
-					setErr(err)
 					return
 				}
 				status := "proved"
@@ -315,8 +322,8 @@ func VerifyFuncs(m *module.Module, ms *ModuleSpecs, targets []FuncTarget, opts O
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if err := context.Cause(workers); err != nil {
+		return nil, err
 	}
 	return results, nil
 }
@@ -328,8 +335,8 @@ type z3Worker struct {
 	stderr bytes.Buffer
 }
 
-func startZ3Worker(z3Path string, timeoutMS int) (*z3Worker, error) {
-	cmd := exec.Command(z3Path, "-in", fmt.Sprintf("-t:%d", timeoutMS))
+func startZ3Worker(ctx context.Context, z3Path string, timeoutMS int) (*z3Worker, error) {
+	cmd := exec.CommandContext(ctx, z3Path, "-in", fmt.Sprintf("-t:%d", timeoutMS))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -344,6 +351,15 @@ func startZ3Worker(z3Path string, timeoutMS int) (*z3Worker, error) {
 		r:     bufio.NewReader(stdout),
 	}
 	cmd.Stderr = &zw.stderr
+	// A wrapper may pass the pipes to another process. Unblock runPlan even
+	// when a descendant keeps the other ends open after the solver dies.
+	cmd.Cancel = func() error {
+		err := cmd.Process.Kill()
+		_ = stdout.Close()
+		_ = stdin.Close()
+		return err
+	}
+	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -396,12 +412,12 @@ func (zw *z3Worker) runPlan(timeoutMS int, plan *funcPlan, needReset bool) ([]Ch
 		q.WriteString("))\n(check-sat)\n")
 		if _, err := io.WriteString(zw.stdin, q.String()); err != nil {
 			zw.kill()
-			return nil, fmt.Errorf("z3 write: %w (%s)", err, zw.stderr.String())
+			return nil, fmt.Errorf("z3 write: %w", err)
 		}
 		line, err := readNonEmptyLine(zw.r)
 		if err != nil {
 			zw.kill()
-			return nil, fmt.Errorf("z3 read: %w (%s)", err, zw.stderr.String())
+			return nil, fmt.Errorf("z3 read: %w", err)
 		}
 		ans := strings.TrimSpace(line)
 		if strings.HasPrefix(ans, "(error") {
