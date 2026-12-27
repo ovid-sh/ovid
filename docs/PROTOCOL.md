@@ -191,6 +191,8 @@ below. Codes:
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
 | `unsupported_host` | the module exists but this host cannot lock it for writing | |
+| `canceled` | the Go CLI stopped before publishing any source or manifest changes | |
+| `lock_cleanup` | the writer could not remove its marker after the command. Changes may already be committed | `message` includes the marker path |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the manifest or shared lock file), `waited_ms` |
 | `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
@@ -514,6 +516,18 @@ lock while another writer holds the new inode and the shared marker. If a
 writer crashes, remove a stale marker only after checking that no writer
 is active on **any** host. A timeout never removes another writer's marker.
 The self-hosted CLI fails immediately on marker contention.
+
+For guarded writes the Go CLI handles Ctrl-C and SIGTERM cooperatively.
+It cancels lock waits and downloads, and checks for cancellation before
+publishing files. Once publication begins, it finishes the batch under
+the lock and reports the actual result. A forced kill or crash can still
+require manual marker removal.
+
+If releasing the marker fails, both CLIs exit with failure and append a
+final `lock_cleanup` error, even after a successful write receipt. Keep
+the earlier receipt. Check for active writers on all hosts before removing
+a stale marker. Reread the module and plan any remaining changes. Do not
+replay the original command.
 
 Dry runs skip the write lock, leave source files unchanged and can see
 concurrent changes. Loading dependencies may populate `.ovid/cache`.
