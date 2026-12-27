@@ -1,12 +1,15 @@
+//go:build wasip1
+
 package tool
 
 import (
 	"bytes"
-	"os"
+	"runtime"
+	"strings"
 	"testing"
 )
 
-func TestWASIPrivateStaging(t *testing.T) {
+func TestUnsupportedPrivateStaging(t *testing.T) {
 	dir := mkmod(t, demo("package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return 0 }\nfunc TestOK(io *ovid/io.Cap) i64 { return 0 }\n"))
 	var b bytes.Buffer
 	for name, run := range map[string]func() int{
@@ -16,7 +19,11 @@ func TestWASIPrivateStaging(t *testing.T) {
 		b.Reset()
 		code := run()
 		result := last(t, b.String())
-		if code == ExitOK || result["error"] != "run" || result["message"] != os.ErrPermission.Error() {
+		msg, _ := result["message"].(string)
+		hint, _ := result["hint"].(string)
+		if code == ExitOK || result["error"] != "run" || !strings.Contains(msg, runtime.GOOS) ||
+			!strings.Contains(msg, "private executable staging") || !strings.Contains(hint, "Linux x86-64") ||
+			strings.Contains(hint, "TMPDIR") || strings.Contains(hint, "/proc") {
 			t.Errorf("%s: %d %s", name, code, b.String())
 		}
 	}
