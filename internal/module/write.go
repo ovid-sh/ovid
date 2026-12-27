@@ -12,6 +12,8 @@ import (
 	"ovid/internal/hostfs"
 )
 
+const sourceWritesSupported = runtime.GOOS != "wasip1"
+
 // WriteFiles replaces or creates several files as close to all-or-nothing
 // as a filesystem allows, which is not all-or-nothing. Every new content
 // goes to its own temp file in the target's directory and is fsynced; a
@@ -31,7 +33,7 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 // WriteFilesContext allows cancellation up to publication. Finish an active
 // rename batch under the lock to avoid introducing a partial write on Ctrl-C.
 func WriteFilesContext(ctx context.Context, files map[string][]byte, mode os.FileMode) (written []string, err error) {
-	if runtime.GOOS == "wasip1" {
+	if !sourceWritesSupported {
 		return nil, os.ErrPermission
 	}
 	var paths []string
@@ -120,7 +122,11 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		if err != nil {
 			return err
 		}
-		return os.Link(f.Name(), p)
+		err = os.Link(f.Name(), p)
+		if os.IsExist(err) {
+			return &os.PathError{Op: "publish", Path: p, Err: os.ErrExist}
+		}
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
