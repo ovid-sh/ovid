@@ -44,3 +44,30 @@ func TestReadOnlyPlanning(t *testing.T) {
 		}
 	}
 }
+
+// Simulate a writer growing a non-default file after the preview loaded it.
+func TestAppendPreviewSnapshot(t *testing.T) {
+	const original = "package demo\n\nfunc One() i64 { return 1 }\n"
+	files := demo("package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return 0 }\n")
+	files["demo/other.ov"] = original
+	dir := mkmod(t, files)
+	m, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "demo", "other.ov")
+	if err := os.WriteFile(file, []byte(original+"\nfunc Two() i64 { return 2 }\n\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	op := EditOp{Op: "append", Into: "demo", File: "demo/other.ov", Text: "func Three() i64 { return 3 }"}
+	sp, e := planOp(m, 0, op, false, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(sp) != 1 {
+		t.Fatalf("got %d splices", len(sp))
+	}
+	if sp[0].off != len(original) || sp[0].end != len(original) || sp[0].text != "\n"+op.Text+"\n" {
+		t.Fatalf("append should use the loaded file: %+v", sp[0])
+	}
+}

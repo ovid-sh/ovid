@@ -132,7 +132,7 @@ func TestWith(dir string, o TestOpts, w io.Writer) int {
 		err = terr
 	}
 	if err != nil {
-		return fail(w, "run", err.Error(), tmpHint)
+		return fail(w, "run", err.Error(), stagingHint(err))
 	}
 	defer st.done()
 	passed, failed := 0, 0
