@@ -38,9 +38,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/guest/tmp"
           GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/module.wasm" ./internal/module
-          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/module.wasm" -test.run "^TestWASIWriteGuards$"
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/module.wasm" -test.run "^(TestWASIWriteGuards|TestSourceWriteGuard|TestWriteFilesFails.*)$"
           GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/tool.wasm" ./internal/tool
-          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/tool.wasm" -test.run "^(TestReadOnlyPlanning|TestWASIPrivateStaging|TestHostBuildOutput)$"
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/tool.wasm" -test.run "^(TestReadOnlyPlanning|TestUnsupportedPrivateStaging|TestWASIExistingOutput|TestHostBuildOutput)$"
       # Build time and size of the self-hosted compiler, kept with the run
       # (#11). A shared runner is noisy, so this is a record, not a check;
       # TestSelfHostSize is the check.
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows|TestHostBuildOutput|TestReadOnlyPlanning)'
+      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows|TestWriteFilesFails|TestHostBuildOutput|TestReadOnlyPlanning)'
 
   macos:
     runs-on: macos-latest
