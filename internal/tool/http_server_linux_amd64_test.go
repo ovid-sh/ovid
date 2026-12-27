@@ -67,6 +67,8 @@ func main(io *ovid/io.Cap) i64 {
       var req *ovid/http.Request = ovid/http.ReadConn(io, conn, 5000)
       if req != 0 as *ovid/http.Request {
         var res *ovid/http.Response = ovid/http.NewResponse(io)
+        // This fixture handles exactly one request per accepted connection.
+        ovid/http.SetHeader(io, res, "Connection", "close")
         var rc i64 = 0
         if ovid/http.Err(req) == 0 {
           rc = handle(io, req, res)

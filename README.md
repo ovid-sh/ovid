@@ -24,6 +24,14 @@ ovid test           # runs TestGreeting
 ovid help           # overview; `ovid help agent` is everything before a first edit
 ```
 
+## Building the CLI for other hosts
+
+Run `./scripts/build-tools.sh` from the repository root to build the CLI
+for Linux amd64, Windows amd64, macOS arm64 and WASI Preview 1. Outputs
+go under `bin/<os>-<arch>/`. These targets describe the host running the
+compiler. Generated programs still target Linux x86-64. Windows and WASI
+builds currently reject source edits, dependency pinning and binary output.
+
 ## A module
 
 ```text

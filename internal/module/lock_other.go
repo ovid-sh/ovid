@@ -2,13 +2,15 @@
 
 package module
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
-// LockWait is a no-op where flock is not available: it never waits, so it
-// never times out.
+// Never edit a shared module without mutual exclusion.
 func LockWait(dir string, timeout time.Duration, waiting func(path string)) (unlock func(), err error) {
 	if _, err := Find(dir); err != nil {
 		return nil, err
 	}
-	return func() {}, nil
+	return nil, errors.New("module writes require file locking, unavailable on this host")
 }

@@ -3,6 +3,7 @@ package module
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 )
 
@@ -70,6 +71,10 @@ var (
 // file that can be made again, like a build's output, where WriteFiles is
 // for source. Mode 0 means what it does to WriteFiles.
 func ReplaceFile(p string, src []byte, mode os.FileMode) error {
+	// Refuse staging where Unix mode bits cannot protect the temporary file.
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" {
+		return os.ErrPermission
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
