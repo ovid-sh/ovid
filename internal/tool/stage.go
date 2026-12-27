@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,13 @@ import (
 
 // tmpHint is what to do when run or test cannot place or start a program.
 const tmpHint = "run and test write the program to a temporary directory and execute it there: set TMPDIR to a directory that is writable and not mounted noexec, or mount /proc so the program can run from memory"
+
+func stagingHint(err error) string {
+	if errors.Is(err, errors.ErrUnsupported) {
+		return "use a Linux x86-64 host to run programs and tests"
+	}
+	return tmpHint
+}
 
 // staged is a compiled program placed where it can be executed.
 type staged struct {

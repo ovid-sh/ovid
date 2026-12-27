@@ -3,6 +3,8 @@
 package hostfs
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,7 +12,7 @@ import (
 
 func BuildDir() (string, error) {
 	if runtime.GOOS == "wasip1" {
-		return "", os.ErrPermission
+		return "", fmt.Errorf("private executable staging on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 	}
 	return os.MkdirTemp("", "ovid-build-*")
 }
