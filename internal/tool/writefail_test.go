@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"ovid/internal/hostfs"
@@ -26,8 +27,13 @@ func TestWriteFailureReceipt(t *testing.T) {
 		t.Fatalf("%v", r)
 	}
 	r = writeFailure(m, []string{a, b}, []string{a}, &hostfs.RecoveryError{Target: b, Err: errors.New("restore failed")})
-	if r["recovery_file"] != "app/util/util.ov" || len(r["unwritten_files"].([]string)) != 0 {
+	if r["recovery_file"] != "app/util/util.ov" || !reflect.DeepEqual(r["written_files"], []string{"app/a.ov"}) || len(r["unwritten_files"].([]string)) != 0 {
 		t.Fatal(r)
+	}
+	for _, want := range []string{"backup", "Do not replay", "Read the module again", "replan"} {
+		if !strings.Contains(r["hint"].(string), want) {
+			t.Fatalf("missing %q in %v", want, r)
+		}
 	}
 	// A directory sync that failed: every file was renamed.
 	r = writeFailure(m, []string{a, b}, []string{a, b}, errors.New("sync failed"))
