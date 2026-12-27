@@ -8,6 +8,8 @@ import (
 	"sort"
 )
 
+const sourceWritesSupported = runtime.GOOS != "windows" && runtime.GOOS != "wasip1"
+
 // WriteFiles replaces or creates several files as close to all-or-nothing
 // as a filesystem allows, which is not all-or-nothing. Every new content
 // goes to its own temp file in the target's directory and is fsynced; a
@@ -21,7 +23,7 @@ import (
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
-	if runtime.GOOS == "wasip1" || runtime.GOOS == "windows" {
+	if !sourceWritesSupported {
 		return nil, os.ErrPermission
 	}
 	var paths []string
@@ -101,7 +103,11 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		if err != nil {
 			return err
 		}
-		return os.Link(f.Name(), p)
+		err = os.Link(f.Name(), p)
+		if os.IsExist(err) {
+			return &os.PathError{Op: "publish", Path: p, Err: os.ErrExist}
+		}
+		return err
 	}
 	// Refuse staging where Unix mode bits cannot protect the temporary file.
 	if runtime.GOOS == "windows" {

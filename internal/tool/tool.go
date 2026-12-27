@@ -260,6 +260,11 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 		}
 	}
 	o, err := compileToOpts(m, prog, out, cOpts)
+	if runtime.GOOS == "wasip1" && os.IsExist(err) {
+		if pe, ok := err.(*os.PathError); ok && pe.Path == out {
+			return fail(w, "write", err.Error(), "WASI cannot overwrite an existing output. Choose a fresh -o path or remove the existing output first")
+		}
+	}
 	if errors.Is(err, module.ErrProtectedOutput) {
 		return fail(w, "unsupported_host", err.Error(), "build on a Linux or macOS host")
 	}
@@ -352,7 +357,7 @@ func RunWith(dir string, args []string, o RunOpts, w io.Writer) int {
 		err = terr
 	}
 	if err != nil {
-		fail(w, "run", err.Error(), tmpHint)
+		fail(w, "run", err.Error(), stagingHint(err))
 		return ExitBuild
 	}
 	defer st.done()
