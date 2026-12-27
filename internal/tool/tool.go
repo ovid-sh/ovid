@@ -254,6 +254,9 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 		}
 	}
 	o, err := compileToOpts(m, prog, out, cOpts)
+	if errors.Is(err, module.ErrProtectedOutput) {
+		return fail(w, "unsupported_host", err.Error(), "build on a Linux or macOS host")
+	}
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
 	}
