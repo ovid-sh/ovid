@@ -4,6 +4,7 @@ package tool
 
 import (
 	"bytes"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,13 +61,25 @@ type checked struct {
 	diags []module.Diag
 }
 
+type writeGuard struct{ release func() error }
+
+func (g *writeGuard) finish(w io.Writer, exit *int) {
+	if g.release == nil {
+		return
+	}
+
+	if err := g.release(); err != nil {
+		*exit = fail(w, "lock_cleanup", err.Error(), "changes may already be committed. Do not replay the command. Check for active writers on all hosts before removing a stale marker, then reread the module and replan")
+	}
+}
+
 // lockModule takes the module's write lock (see module.LockWait), waiting
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
-// cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+// cannot be had it reports why and returns a nil guard and the exit code.
+func lockModule(dir string, dryRun bool, w io.Writer) (*writeGuard, int) {
 	if dryRun {
-		return func() {}, ExitOK
+		return &writeGuard{}, ExitOK
 	}
 	if dir == "" {
 		dir = "."
@@ -76,10 +89,13 @@ func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) 
 		fail(w, "usage", err.Error(), "unset it to wait the default "+module.DefaultLockTimeout.String())
 		return nil, ExitUsage
 	}
-	unlock, err = module.LockWait(dir, timeout, func(path string) {
+	unlock, err := module.LockWait(dir, timeout, func(path string) {
 		emit(w, map[string]any{"fact": "waiting", "for": "lock", "file": path, "timeout_ms": timeout.Milliseconds(),
 			"message": "another ovid command is writing this module; waiting up to " + timeout.String() + " for its lock"})
 	})
+	if err == nil {
+		return &writeGuard{release: unlock}, ExitOK
+	}
 	var te *module.LockTimeoutError
 	switch {
 	case errors.Is(err, module.ErrLockUnsupported):
@@ -87,13 +103,12 @@ func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) 
 	case errors.As(err, &te):
 		emit(w, map[string]any{"ok": false, "error": "lock_timeout", "message": te.Error() + "; nothing was written",
 			"file": te.Path, "waited_ms": te.Waited.Milliseconds(),
-			"hint": "run the command again; if no other ovid is running, find the holder of the lock (lsof " + te.Path + "). " +
+			"hint": "retry or check for writers on all hosts before removing a stale .ovid-write.lock. " +
 				module.LockTimeoutEnv + "=30s waits longer"})
 		return nil, ExitFail
-	case err != nil:
+	default:
 		return nil, fail(w, "load", err.Error(), "")
 	}
-	return unlock, ExitOK
 }
 
 func load(dir string) (*module.Module, error) {

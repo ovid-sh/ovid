@@ -17,17 +17,17 @@ type FetchOpts struct {
 // Fetch resolves every `fetch` entry in ovid.mod, caches content-addressed copies
 // in .ovid/cache, optionally pins missing sha256: hashes in ovid.mod (--pin),
 // or requires every entry to be pinned and verified (--verify).
-func Fetch(dir string, o FetchOpts, w io.Writer) int {
+func Fetch(dir string, o FetchOpts, w io.Writer) (exit int) {
 	if o.Pin && o.Verify {
 		_ = fail(w, "usage", "--pin and --verify cannot be combined", "")
 		return ExitUsage
 	}
 	if o.Pin {
-		unlock, code := lockModule(dir, false, w)
-		if unlock == nil {
+		writer, code := lockModule(dir, false, w)
+		if writer == nil {
 			return code
 		}
-		defer unlock()
+		defer writer.finish(w, &exit)
 	}
 	root, err := module.Find(dir)
 	if err != nil {

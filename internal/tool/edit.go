@@ -252,12 +252,12 @@ func EditOne(dir string, op EditOp, textFrom string, o EditOpts, w io.Writer) in
 	return runEdit(dir, &EditReq{Ops: []EditOp{op}}, o, w)
 }
 
-func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
-	unlock, code := lockModule(dir, o.DryRun, w)
-	if unlock == nil {
+func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
+	writer, code := lockModule(dir, o.DryRun, w)
+	if writer == nil {
 		return code
 	}
-	defer unlock()
+	defer writer.finish(w, &exit)
 	m, err := load(dir)
 	if err != nil {
 		return fail(w, "load", err.Error(), "")

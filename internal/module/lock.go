@@ -33,7 +33,7 @@ func LockTimeout() (time.Duration, error) {
 // LockTimeoutError is returned when another process held the lock for the
 // whole wait.
 type LockTimeoutError struct {
-	Path   string // the locked file, ovid.mod
+	Path   string // the manifest or shared marker
 	Waited time.Duration
 }
 
