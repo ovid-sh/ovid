@@ -1,6 +1,7 @@
 package module
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -68,6 +69,9 @@ var (
 	syncDirOf  = syncDir
 )
 
+// ErrProtectedOutput distinguishes a host limitation from a path permission error.
+var ErrProtectedOutput = fmt.Errorf("protected output staging is unsupported on %s: %w", runtime.GOOS, os.ErrPermission)
+
 // ReplaceFile replaces or creates p in one step, through a temp file in its
 // directory and a rename, so a reader sees the old file or the new one and
 // a program running from p can be replaced. Nothing is synced: it is for a
@@ -78,7 +82,7 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		// Preview 1 has no chmod. Only allow new, public build artifacts,
 		// never source replacement or a supposedly private temp file.
 		if mode != 0755 {
-			return os.ErrPermission
+			return ErrProtectedOutput
 		}
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			return err
@@ -101,7 +105,7 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 	}
 	// Refuse staging where Unix mode bits cannot protect the temporary file.
 	if runtime.GOOS == "windows" {
-		return os.ErrPermission
+		return ErrProtectedOutput
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
