@@ -228,7 +228,7 @@ func TestMoveManyStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code := commitFiles(&b, m, loaded, map[string][]byte{p: []byte("x")}); code != ExitStale {
+	if code := commitFiles(t.Context(), &b, m, loaded, map[string][]byte{p: []byte("x")}); code != ExitStale {
 		t.Fatalf("commit %d %s", code, b.String())
 	}
 	if got, _ := os.ReadFile(p); string(got) != moveManyFiles()["app/util/util.ov"] {
@@ -236,7 +236,7 @@ func TestMoveManyStale(t *testing.T) {
 	}
 	// A file the plan creates must not have appeared meanwhile.
 	b.Reset()
-	if code := commitFiles(&b, m, map[string][]byte{}, map[string][]byte{p: []byte("x")}); code != ExitStale {
+	if code := commitFiles(t.Context(), &b, m, map[string][]byte{}, map[string][]byte{p: []byte("x")}); code != ExitStale {
 		t.Fatalf("commit over a new file %d %s", code, b.String())
 	}
 }
@@ -258,7 +258,7 @@ func TestCommitNewFileAppearedEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b bytes.Buffer
-	if code := commitFiles(&b, m, map[string][]byte{}, map[string][]byte{p: []byte("x")}); code != ExitStale {
+	if code := commitFiles(t.Context(), &b, m, map[string][]byte{}, map[string][]byte{p: []byte("x")}); code != ExitStale {
 		t.Fatalf("commit over an empty new file %d %s", code, b.String())
 	}
 	if got, _ := os.ReadFile(p); len(got) != 0 {
@@ -267,7 +267,7 @@ func TestCommitNewFileAppearedEmpty(t *testing.T) {
 	// A path whose parent is a file cannot be read (ENOTDIR, not ENOENT).
 	b.Reset()
 	q := filepath.Join(dir, "app/main.ov", "x.ov")
-	if code := commitFiles(&b, m, map[string][]byte{}, map[string][]byte{q: []byte("x")}); code != ExitStale {
+	if code := commitFiles(t.Context(), &b, m, map[string][]byte{}, map[string][]byte{q: []byte("x")}); code != ExitStale {
 		t.Fatalf("commit under a file %d %s", code, b.String())
 	}
 }

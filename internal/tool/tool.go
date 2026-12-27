@@ -4,6 +4,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,13 +61,31 @@ type checked struct {
 	diags []module.Diag
 }
 
+type writeGuard struct {
+	ctx     context.Context
+	stop    context.CancelFunc
+	release func() error
+}
+
+// Only the writer releases the marker, after all file operations have
+// returned. The signal handler merely requests cancellation.
+func (g *writeGuard) finish(w io.Writer, exit *int) {
+	if g.release == nil {
+		return
+	}
+	defer g.stop()
+	if err := g.release(); err != nil {
+		*exit = fail(w, "lock_cleanup", err.Error(), "changes may already be committed. Do not replay the command. Check for active writers on all hosts before removing a stale marker, then reread the module and replan")
+	}
+}
+
 // lockModule takes the module's write lock (see module.LockWait), waiting
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
-// cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+// cannot be had it reports why and returns a nil guard and the exit code.
+func lockModule(dir string, dryRun bool, w io.Writer) (*writeGuard, int) {
 	if dryRun {
-		return func() {}, ExitOK
+		return &writeGuard{ctx: context.Background()}, ExitOK
 	}
 	if dir == "" {
 		dir = "."
@@ -76,12 +95,19 @@ func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) 
 		fail(w, "usage", err.Error(), "unset it to wait the default "+module.DefaultLockTimeout.String())
 		return nil, ExitUsage
 	}
-	unlock, err = module.LockWait(dir, timeout, func(path string) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	unlock, err := module.LockWaitContext(ctx, dir, timeout, func(path string) {
 		emit(w, map[string]any{"fact": "waiting", "for": "lock", "file": path, "timeout_ms": timeout.Milliseconds(),
 			"message": "another ovid command is writing this module; waiting up to " + timeout.String() + " for its lock"})
 	})
+	if err == nil {
+		return &writeGuard{ctx: ctx, stop: stop, release: unlock}, ExitOK
+	}
+	stop()
 	var te *module.LockTimeoutError
 	switch {
+	case errors.Is(err, context.Canceled):
+		return nil, fail(w, "canceled", err.Error(), "")
 	case errors.Is(err, module.ErrLockUnsupported):
 		return nil, fail(w, "unsupported_host", err.Error(), "")
 	case errors.As(err, &te):
@@ -90,10 +116,23 @@ func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) 
 			"hint": "retry or check for writers on all hosts before removing a stale .ovid-write.lock. " +
 				module.LockTimeoutEnv + "=30s waits longer"})
 		return nil, ExitFail
-	case err != nil:
+	default:
 		return nil, fail(w, "load", err.Error(), "")
 	}
-	return unlock, ExitOK
+}
+
+func loadForWrite(ctx context.Context, dir string, overlay map[string][]byte, w io.Writer) (*module.Module, int) {
+	if dir == "" {
+		dir = "."
+	}
+	m, err := module.LoadOverlayContext(ctx, dir, overlay)
+	if ctx.Err() != nil {
+		return nil, fail(w, "canceled", ctx.Err().Error(), "")
+	}
+	if err != nil {
+		return nil, fail(w, "load", err.Error(), "")
+	}
+	return m, ExitOK
 }
 
 func load(dir string) (*module.Module, error) {

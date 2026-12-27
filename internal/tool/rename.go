@@ -39,15 +39,15 @@ func identByte(c byte) bool {
 // with its name, that word too: a field, local, or other declaration
 // spelled the same, or any other mention in a comment or string, is left
 // alone. It refuses names that collide and changes that add check errors.
-func Rename(dir, q, to, name string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, dryRun, w)
-	if unlock == nil {
+func Rename(dir, q, to, name string, dryRun bool, w io.Writer) (exit int) {
+	writer, code := lockModule(dir, dryRun, w)
+	if writer == nil {
 		return code
 	}
-	defer unlock()
-	m, err := load(dir)
-	if err != nil {
-		return fail(w, "load", err.Error(), "")
+	defer writer.finish(w, &exit)
+	m, code := loadForWrite(writer.ctx, dir, nil, w)
+	if m == nil {
+		return code
 	}
 	if len(m.Errors) > 0 {
 		(&checked{m: m, diags: m.Errors}).writeDiags(w)
@@ -142,7 +142,7 @@ func Rename(dir, q, to, name string, dryRun bool, w io.Writer) int {
 			return fail(w, "std", "a use sits in a shipped package", "")
 		}
 	}
-	return applySplices(w, dir, m, sps, nil, dryRun, guardNoWorse, false,
+	return applySplices(writer.ctx, w, dir, m, sps, nil, dryRun, guardNoWorse, false,
 		map[string]any{"from": t.ID, "to": to, "edits": len(sps), "refs": len(rs), "id": renamedID(t, old, to), "doc": doc})
 }
 
