@@ -971,8 +971,13 @@ func appendDecl(m *module.Module, i int, p *ir.Package, op EditOp, force bool) (
 		if filepath.ToSlash(filepath.Dir(op.File)) != p.Path {
 			return nil, &editErr{code: "bad_edit", msg: op.File + " is not in package directory " + p.Path}
 		}
-		if b, err := os.ReadFile(abs); err == nil {
-			return []*splice{{op: i, abs: abs, off: len(b), end: len(b), text: sepFor(b) + text + "\n"}}, nil
+		// planSplices applies these offsets to the loaded snapshot. The file
+		// on disk may already have changed during a lock-free preview.
+		for _, f := range m.Files {
+			if f.Abs == abs {
+				n := len(f.Src)
+				return []*splice{{op: i, abs: abs, off: n, end: n, text: sepFor(f.Src) + text + "\n"}}, nil
+			}
 		}
 		return []*splice{{op: i, abs: abs, isNew: true, text: "package " + p.Path + "\n\n" + text + "\n"}}, nil
 	}

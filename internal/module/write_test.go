@@ -12,6 +12,9 @@ import (
 // their paths and the new text WriteFiles is asked to put there.
 func writeFixture(t *testing.T) (a, b string, files map[string][]byte) {
 	t.Helper()
+	if !sourceWritesSupported {
+		t.Skip("this host rejects source writes before publication")
+	}
 	d := t.TempDir()
 	a, b = filepath.Join(d, "a.ov"), filepath.Join(d, "b.ov")
 	for _, p := range []string{a, b} {
@@ -39,6 +42,19 @@ func noTemps(t *testing.T, dir string) {
 		if filepath.Ext(e.Name()) == ".ovid-tmp" {
 			t.Fatalf("left %s", e.Name())
 		}
+	}
+}
+
+func TestSourceWriteGuard(t *testing.T) {
+	if sourceWritesSupported {
+		t.Skip("host supports source writes")
+	}
+	path := filepath.Join(t.TempDir(), "source.ov")
+	if done, err := WriteFiles(map[string][]byte{path: []byte("new")}, 0); !errors.Is(err, os.ErrPermission) || len(done) != 0 {
+		t.Fatalf("written %v, error %v", done, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected source: %v", err)
 	}
 }
 
@@ -74,7 +90,7 @@ func TestWriteFilesFailsAtTheSecondRename(t *testing.T) {
 		if n++; n == 2 {
 			return errors.New("injected")
 		}
-		return os.Rename(from, to)
+		return oldRename(from, to)
 	}
 	t.Cleanup(func() { renameFile = oldRename })
 	done, err := WriteFiles(files, 0)

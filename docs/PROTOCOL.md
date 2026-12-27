@@ -193,7 +193,7 @@ below. Codes:
 | `unsupported_host` | the module exists but this host cannot lock it for writing | |
 | `lock_cleanup` | the writer could not remove its marker after the command. Changes may already be committed | `message` includes the marker path |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the manifest or shared lock file), `waited_ms` |
-| `write` | writing failed after the edit was planned and checked: see When a write fails | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
+| `write` | writing a checked edit failed (see When a write fails), or the WASI build destination already exists | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
 | `check` | an edit would add check errors (or leave any, with `--require-clean`); nothing was written | `errors`, `errors_before`; the new diagnostics precede it |
 | `stale` | exit 2. An `expect` hash no longer matches, or the module `revision` moved, or a file changed on disk while the edit ran (or one it would create appeared) | `id`, `hash`, `text` (the current source), `decl`, `decl_hash`; `revision` for a revision guard; `id`, `copies` (as for `ambiguous_id`) when no copy of a duplicated id has the hash |
