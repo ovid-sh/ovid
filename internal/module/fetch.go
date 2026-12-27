@@ -285,6 +285,11 @@ func fetchResponse(client *http.Client, req *http.Request, roots *x509.CertPool,
 // ResolveFetch loads spec from .ovid/cache (when pinned) or fetches it over HTTP,
 // verifying checksums and populating .ovid/cache/<sha256>.ov when not offline.
 func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha string, fromCache bool, err error) {
+	return ResolveFetchContext(context.Background(), root, spec, offline)
+}
+
+// ResolveFetchContext cancels an in-flight download when the writer stops.
+func ResolveFetchContext(ctx context.Context, root string, spec FetchSpec, offline bool) (data []byte, sha string, fromCache bool, err error) {
 	if spec.SHA256 != "" {
 		cachePath := filepath.Join(root, ".ovid", "cache", spec.SHA256+".ov")
 		if cached, rerr := os.ReadFile(cachePath); rerr == nil && sha256Hex(cached) == spec.SHA256 {
@@ -305,7 +310,7 @@ func ResolveFetch(root string, spec FetchSpec, offline bool) (data []byte, sha s
 			return nil, "", false, fmt.Errorf("fetch %s: no certificates in OVID_CA_FILE %s", spec.Pkg, caFile)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
 	if err != nil {
@@ -377,11 +382,6 @@ func PinModFetches(modSrc []byte, hashes map[string]string) ([]byte, int) {
 		out.WriteString(raw)
 	}
 	return []byte(out.String()), pinned
-}
-
-func fetchPackage(root string, spec FetchSpec) ([]byte, error) {
-	data, _, _, err := ResolveFetch(root, spec, false)
-	return data, err
 }
 
 func writeCacheAtomic(cachePath string, data []byte) {
