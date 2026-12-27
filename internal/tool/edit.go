@@ -423,7 +423,7 @@ func writeFailure(m *module.Module, paths, done []string, err error) map[string]
 		"hint": "written_files have the new text; unwritten_files were not replaced (an existing file keeps its old text, a new one is still absent); read the module again (its revision, outline, show) before planning anything: replaying the edit could apply it twice"}
 	if recovery != nil && !recovery.Published {
 		result["recovery_file"] = rel(m, recovery.Target)
-		result["hint"] = "inspect the destination, backup and staging paths in the message before retrying"
+		result["hint"] = "inspect the destination, backup and staging paths in the message and recover the file. Do not replay the edit. Read the module again and replan the remaining changes to avoid applying earlier edits twice"
 	}
 	return result
 }

@@ -24,16 +24,37 @@ type FetchLine struct {
 }
 
 // Share the Go CLI's exclusive marker even when flock is local to one host.
-func ClaimWriter(io *ovid/io.Cap, lf *ovid/io.File, path bytes) bool {
-  if ovid/io.Flock(io, lf, ovid/io.FLOCK_EX) != 0 {
-    return false
+func ClaimWriter(io *ovid/io.Cap, lf *ovid/io.File, path bytes) i64 {
+  var fe i64 = ovid/io.Flock(io, lf, ovid/io.FLOCK_EX)
+  if fe != 0 {
+    return fe
   }
   var f *ovid/io.File, e i64 = ovid/io.Open(io, path, (ovid/io.O_WRONLY + ovid/io.O_CREAT) + ovid/io.O_EXCL, 384)
-  if e != 0 {
-    return false
+  if e == 0 {
+    ovid/io.Close(f)
   }
-  ovid/io.Close(f)
-  return true
+  return e
+}
+
+func LockWriter(io *ovid/io.Cap, modPath bytes, path bytes) (*ovid/io.File, i64) {
+  var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
+  if le != 0 {
+    Fail(io, "load", modPath)
+    return lf, le
+  }
+  var e i64 = ClaimWriter(io, lf, path)
+  if e != 0 {
+    ovid/io.Close(lf)
+    var b *ovid/mem.Buf = ovid/parse.Msg(io, path)
+    if e == ovid/io.E_EXIST {
+      ovid/mem.WBytes(io, b, " exists")
+    } else {
+      ovid/mem.WBytes(io, b, " errno ")
+      ovid/parse.WInt(io, b, e)
+    }
+    Fail(io, "lock", bytes(b.data, b.len))
+  }
+  return lf, e
 }
 
 func fetchJoin(io *ovid/io.Cap, a bytes, b bytes) bytes {
@@ -384,14 +405,10 @@ func CmdFetch(io *ovid/io.Cap) i64 {
     return runFetchLocked(io, a, cur, modSrc)
   }
   var modPath bytes = fetchJoin(io, cur, "ovid.mod")
-  var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
-  if le != 0 {
-    return Fail(io, "load", modPath)
-  }
   var marker bytes = fetchJoin(io, cur, ".ovid-write.lock")
-  if !ClaimWriter(io, lf, marker) {
-    ovid/io.Close(lf)
-    return Fail(io, "lock", marker)
+  var lf *ovid/io.File, lockErr i64 = LockWriter(io, modPath, marker)
+  if lockErr != 0 {
+    return 1
   }
   var latestMod bytes, rerr i64 = ovid/io.ReadFile(io, modPath)
   var rc i64 = 1
