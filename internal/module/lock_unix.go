@@ -7,7 +7,8 @@ import (
 	"syscall"
 )
 
-// Keep coordinating with earlier Unix writers that only flock ovid.mod.
+// The flock also excludes legacy writers on this inode. Only the shared
+// marker spans manifest replacement, so every writer must support it.
 func tryManifestLock(path string) (func(), error) {
 	f, err := os.Open(path)
 	if err != nil {

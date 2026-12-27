@@ -21,6 +21,21 @@ func TestSelfHostFetchParity(t *testing.T) {
 	}
 	needExec(t)
 
+	t.Run("read_only_marker", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can write read-only directories")
+		}
+		dir := mkmod(t, map[string]string{})
+		if err := os.Chmod(dir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0755)
+		out, err := exec.Command(self, "fetch", dir, "--pin", "--offline").CombinedOutput()
+		if err == nil || lastJSONObj(t, out)["error"] != "lock" || !strings.Contains(string(out), ".ovid-write.lock errno 13") {
+			t.Fatalf("missing marker creation error: %s", out)
+		}
+	})
+
 	mathSrc := "package ext/math\n\nfunc One() i64 { return 1 }\n"
 	mathSum := shaHexString(mathSrc)
 
