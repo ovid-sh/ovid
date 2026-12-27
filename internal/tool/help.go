@@ -436,7 +436,7 @@ ovid move <id|name>... <pkg> [--file pkg/x.ov] [--dry-run]
   needed; requalifies every use and adds the imports files now need.
   Refuses changes that add check errors. Several names move in order, all or
   none: each move is planned in memory over the ones before it, and only
-  when all pass are the files written, together; --dry-run writes nothing.
+  when all pass are the files written, together; --dry-run leaves source unchanged.
   One receipt per name, then {"ok":true,"moved":[...],"to","written"}.
 ovid init <dir> [--name N]   writes ovid.mod, <N>/main.ov, <N>/main_test.ov
 ovid dump [--pkg P] [-o file]
@@ -519,16 +519,19 @@ writes it anyway (one step of a change that spans several edits).
 --verify also runs ovid verify (Z3) on touched functions and their direct
 callers, refusing to write if verification fails (--verify-timeout sets
 the per-VC solver timeout, --z3 picks the z3 binary).
---dry-run applies in memory and reports, without writing; it fails
-(ok:false, exit 1) if the change would add errors.
-Writers (edit, rename, move) take a lock on ovid.mod. If another holds it,
+--dry-run leaves source files unchanged and fails (ok:false, exit 1)
+if the change would add errors. Loading may populate .ovid/cache and
+--verify may update the verification cache even during a dry run.
+All writers must use updated clients, even on Unix. Writers exclusively
+create .ovid-write.lock in the module root. If another holds it,
 one {"fact":"waiting","for":"lock"} line is printed, and after 10s
 (OVID_LOCK_TIMEOUT=30s, 500ms, 0 changes it) the command fails with
 lock_timeout, writing nothing.
 Writing the files is the last step and is not atomic across files: they
 are renamed into place one by one. A "write" failure lists written_files
 (new text) and unwritten_files (an existing file's old text, or a new
-file still absent). Do not replay the edit: read the module again (its
+file still absent). If recovery_file is present, inspect the paths in
+message and recover that file. Do not replay the edit. Read the module again (its
 revision, outline, show) and plan the rest from what is there, since an
 insert or append that reached its file would land twice.
 `

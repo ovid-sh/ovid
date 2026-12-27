@@ -472,14 +472,10 @@ func CmdRename(io *ovid/io.Cap) i64 {
   }
   var dir bytes = bytes(a.dir, ovid/io.CLen(a.dir))
   var modPath bytes = fetchJoin(io, dir, "ovid.mod")
-  var lf *ovid/io.File, le i64 = ovid/io.Open(io, modPath, ovid/io.O_RDONLY, 0)
-  if le != 0 {
-    return Fail(io, "load", modPath)
-  }
   var marker bytes = fetchJoin(io, dir, ".ovid-write.lock")
-  if !ClaimWriter(io, lf, marker) {
-    ovid/io.Close(lf)
-    return Fail(io, "lock", marker)
+  var lf *ovid/io.File, lockErr i64 = LockWriter(io, modPath, marker)
+  if lockErr != 0 {
+    return 1
   }
   var rc i64 = DoRename(io, a, to)
   ovid/io.Unlink(io, marker)
