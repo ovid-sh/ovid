@@ -38,9 +38,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/guest/tmp"
           GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/module.wasm" ./internal/module
-          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/module.wasm" -test.run "^(TestWASIWriteGuards|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestWriteFilesFails.*)$"
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/module.wasm" -test.run "^(TestWASIWriteGuards|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestReplaceFile|TestWriteFiles.*)$"
           GOOS=wasip1 GOARCH=wasm go test -c -o "$RUNNER_TEMP/tool.wasm" ./internal/tool
-          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/tool.wasm" -test.run "^(TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestWASIExistingOutput)$"
+          node internal/tool/testdata/wasi.cjs "$RUNNER_TEMP/guest" "$RUNNER_TEMP/tool.wasm" -test.run "^(TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestNewSourceAppearsDuringPlanning|TestCommitChecksAllInputs|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestWASIExistingOutput)$"
       # Build time and size of the self-hosted compiler, kept with the run
       # (#11). A shared runner is noisy, so this is a record, not a check;
       # TestSelfHostSize is the check.
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: go test ./internal/module ./internal/tool -run '^(TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestWriteFilesFails.*)$'
+      - run: go test ./internal/module ./internal/tool -run '^(TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestNewSourceAppearsDuringPlanning|TestCommitChecksAllInputs|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestReplaceFile|TestWriteFiles.*)$'
 
   macos:
     runs-on: macos-latest

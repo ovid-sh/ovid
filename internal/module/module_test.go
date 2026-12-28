@@ -3,6 +3,7 @@ package module
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -29,6 +30,9 @@ func TestDocStart(t *testing.T) {
 }
 
 func TestWriteFiles(t *testing.T) {
+	if !sourceWritesSupported {
+		t.Skip("this host rejects source writes before publication")
+	}
 	d := t.TempDir()
 	a, b := filepath.Join(d, "a.ov"), filepath.Join(d, "p", "b.ov")
 	if err := os.WriteFile(a, []byte("old"), 0o600); err != nil {
@@ -57,6 +61,9 @@ func TestWriteFiles(t *testing.T) {
 }
 
 func TestReplaceFile(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" {
+		t.Skip("this host cannot replace existing build outputs")
+	}
 	d := t.TempDir()
 	p := filepath.Join(d, "bin", "out")
 	for _, want := range []string{"first", "second"} {
