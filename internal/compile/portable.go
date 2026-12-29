@@ -19,13 +19,17 @@ func Target(name string) (string, string, error) {
 		return "linux/amd64", "", nil
 	case "linux/arm64":
 		return name, "", nil
+	case "windows", "windows/amd64":
+		return "windows/amd64", ".exe", nil
+	case "windows/arm64":
+		return name, ".exe", nil
 	case "macos", "darwin", "macos/arm64", "darwin/arm64":
 		return "darwin/arm64", "", nil
 	case "macos/amd64", "darwin/amd64":
 		return "darwin/amd64", "", nil
 
 	}
-	return "", "", fmt.Errorf("unknown target %q (choose linux or macos)", name)
+	return "", "", fmt.Errorf("unknown target %q (choose linux, windows or macos)", name)
 }
 
 //go:embed guest/runtime.go guest/host_*.go
@@ -47,7 +51,7 @@ func (b *PortableBuilder) Close() error {
 // Compile uses the Go toolchain as a cross-assembler and linker.
 // Only generated names and quoted data enter the temporary source file.
 func (b *PortableBuilder) Compile(p *ir.Program, target string) ([]byte, error) {
-	src, err := portableSource(p)
+	src, err := portableSource(p, target)
 	if err != nil {
 		return nil, err
 	}

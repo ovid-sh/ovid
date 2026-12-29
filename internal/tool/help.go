@@ -295,7 +295,8 @@ ovid check [--facts]
 ovid build [--target platform] [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
                              default out: <module>/bin/<module name>;
                              _test.ov files are left out (so for run)
-  --target linux (default, amd64), linux/arm64, macos (arm64), darwin/amd64.
+  --target linux (default, amd64), linux/arm64, macos (arm64), darwin/amd64,
+  windows (amd64) or windows/arm64. Windows output defaults to .exe.
   An explicit target adds target to the receipt.
   Except on linux/amd64, builds use Go 1.27.5+ on PATH, omit
   syscalls and reject --verify-elide. Sockets and fork return ENOSYS.

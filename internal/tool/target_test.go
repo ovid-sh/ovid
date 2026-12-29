@@ -29,6 +29,7 @@ func main(io *ovid/io.Cap) i64 {
 `))
 	for _, tc := range []struct{ target, platform, suffix, magic string }{
 		{"linux", "linux/amd64", "", "\x7fELF"},
+		{"windows", "windows/amd64", ".exe", "MZ"},
 		{"macos", "darwin/arm64", "", "\xcf\xfa\xed\xfe"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {

@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 // Package guest implements the runtime embedded in portable programs.
 package guest
