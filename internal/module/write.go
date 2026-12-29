@@ -1,14 +1,18 @@
 package module
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+
+	"ovid/internal/hostfs"
 )
 
-const sourceWritesSupported = runtime.GOOS != "windows" && runtime.GOOS != "wasip1"
+const sourceWritesSupported = runtime.GOOS != "wasip1"
 
 // WriteFiles replaces or creates several files as close to all-or-nothing
 // as a filesystem allows, which is not all-or-nothing. Every new content
@@ -16,13 +20,19 @@ const sourceWritesSupported = runtime.GOOS != "windows" && runtime.GOOS != "wasi
 // failure there changes no file. Only when all of them are written are
 // they renamed into place, one by one, in path order, and then each
 // directory is fsynced. If a rename fails, written lists the files already
-// replaced, and the rest are as they were: an existing file with its old
-// text, a new one still absent. If a directory sync fails, written lists
+// replaced. A RecoveryError identifies any path needing manual recovery.
+// If a directory sync fails, written lists
 // every file, all with their new text, whose rename may not yet be
-// durable. Temp files not renamed are removed (a process killed between
+// durable. Temps outside recovery are removed (a process killed between
 // renames leaves them, and the same partial state, behind). Mode 0 keeps
 // an existing file's mode (0644 for a new one).
 func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, err error) {
+	return WriteFilesContext(context.Background(), files, mode)
+}
+
+// WriteFilesContext allows cancellation up to publication. Finish an active
+// rename batch under the lock to avoid introducing a partial write on Ctrl-C.
+func WriteFilesContext(ctx context.Context, files map[string][]byte, mode os.FileMode) (written []string, err error) {
 	if !sourceWritesSupported {
 		return nil, os.ErrPermission
 	}
@@ -38,6 +48,9 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 		}
 	}()
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return nil, err
 		}
@@ -47,9 +60,18 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 		}
 		tmps[p] = t
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dirs := map[string]bool{}
 	for _, p := range paths {
 		if err := renameFile(tmps[p], p); err != nil {
+			if recovery, ok := errors.AsType[*hostfs.RecoveryError](err); ok {
+				delete(tmps, p)
+				if recovery.Published {
+					written = append(written, p)
+				}
+			}
 			return written, err
 		}
 		delete(tmps, p)
@@ -67,12 +89,9 @@ func WriteFiles(files map[string][]byte, mode os.FileMode) (written []string, er
 // renameFile and syncDirOf are WriteFiles's steps that can fail after a
 // file has changed; tests replace them to fail on purpose.
 var (
-	renameFile = os.Rename
+	renameFile = hostfs.Publish
 	syncDirOf  = syncDir
 )
-
-// ErrProtectedOutput distinguishes a host limitation from a path permission error.
-var ErrProtectedOutput = fmt.Errorf("protected output staging is unsupported on %s: %w", runtime.GOOS, os.ErrPermission)
 
 // ReplaceFile replaces or creates p in one step, through a temp file in its
 // directory and a rename, so a reader sees the old file or the new one and
@@ -84,7 +103,7 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		// Preview 1 has no chmod. Only allow new, public build artifacts,
 		// never source replacement or a supposedly private temp file.
 		if mode != 0755 {
-			return ErrProtectedOutput
+			return fmt.Errorf("protected output staging is unsupported on %s: %w", runtime.GOOS, os.ErrPermission)
 		}
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			return err
@@ -109,10 +128,6 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 		}
 		return err
 	}
-	// Refuse staging where Unix mode bits cannot protect the temporary file.
-	if runtime.GOOS == "windows" {
-		return ErrProtectedOutput
-	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
@@ -120,8 +135,10 @@ func ReplaceFile(p string, src []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(t, p); err != nil {
-		os.Remove(t)
+	if err := renameFile(t, p); err != nil {
+		if _, ok := errors.AsType[*hostfs.RecoveryError](err); !ok {
+			os.Remove(t)
+		}
 		return err
 	}
 	return nil
@@ -135,7 +152,7 @@ func writeTemp(p string, src []byte, mode os.FileMode, sync bool) (string, error
 			mode = st.Mode().Perm()
 		}
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".*.ovid-tmp")
+	f, err := hostfs.Stage(p)
 	if err != nil {
 		return "", err
 	}
@@ -157,6 +174,9 @@ func writeTemp(p string, src []byte, mode os.FileMode, sync bool) (string, error
 }
 
 func syncDir(d string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	} // Windows does not support directory fsync.
 	f, err := os.Open(d)
 	if err != nil {
 		return err

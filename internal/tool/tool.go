@@ -4,6 +4,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,13 +61,31 @@ type checked struct {
 	diags []module.Diag
 }
 
+type writeGuard struct {
+	ctx     context.Context
+	stop    context.CancelFunc
+	release func() error
+}
+
+// Only the writer releases the marker, after all file operations have
+// returned. The signal handler merely requests cancellation.
+func (g *writeGuard) finish(w io.Writer, exit *int) {
+	if g.release == nil {
+		return
+	}
+	defer g.stop()
+	if err := g.release(); err != nil {
+		*exit = fail(w, "lock_cleanup", err.Error(), "changes may already be committed. Do not replay the command. Check for active writers on all hosts before removing a stale marker, then reread the module and replan")
+	}
+}
+
 // lockModule takes the module's write lock (see module.LockWait), waiting
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
-// cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+// cannot be had it reports why and returns a nil guard and the exit code.
+func lockModule(dir string, dryRun bool, w io.Writer) (*writeGuard, int) {
 	if dryRun {
-		return func() {}, ExitOK
+		return &writeGuard{ctx: context.Background()}, ExitOK
 	}
 	if dir == "" {
 		dir = "."
@@ -76,24 +95,44 @@ func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) 
 		fail(w, "usage", err.Error(), "unset it to wait the default "+module.DefaultLockTimeout.String())
 		return nil, ExitUsage
 	}
-	unlock, err = module.LockWait(dir, timeout, func(path string) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	unlock, err := module.LockWaitContext(ctx, dir, timeout, func(path string) {
 		emit(w, map[string]any{"fact": "waiting", "for": "lock", "file": path, "timeout_ms": timeout.Milliseconds(),
 			"message": "another ovid command is writing this module; waiting up to " + timeout.String() + " for its lock"})
 	})
+	if err == nil {
+		return &writeGuard{ctx: ctx, stop: stop, release: unlock}, ExitOK
+	}
+	stop()
 	var te *module.LockTimeoutError
 	switch {
+	case errors.Is(err, context.Canceled):
+		return nil, fail(w, "canceled", err.Error(), "")
 	case errors.Is(err, module.ErrLockUnsupported):
 		return nil, fail(w, "unsupported_host", err.Error(), "")
 	case errors.As(err, &te):
 		emit(w, map[string]any{"ok": false, "error": "lock_timeout", "message": te.Error() + "; nothing was written",
 			"file": te.Path, "waited_ms": te.Waited.Milliseconds(),
-			"hint": "run the command again; if no other ovid is running, find the holder of the lock (lsof " + te.Path + "). " +
+			"hint": "retry or check for writers on all hosts before removing a stale .ovid-write.lock. " +
 				module.LockTimeoutEnv + "=30s waits longer"})
 		return nil, ExitFail
-	case err != nil:
+	default:
 		return nil, fail(w, "load", err.Error(), "")
 	}
-	return unlock, ExitOK
+}
+
+func loadForWrite(ctx context.Context, dir string, overlay map[string][]byte, w io.Writer) (*module.Module, int) {
+	if dir == "" {
+		dir = "."
+	}
+	m, err := module.LoadOverlayContext(ctx, dir, overlay)
+	if ctx.Err() != nil {
+		return nil, fail(w, "canceled", ctx.Err().Error(), "")
+	}
+	if err != nil {
+		return nil, fail(w, "load", err.Error(), "")
+	}
+	return m, ExitOK
 }
 
 func load(dir string) (*module.Module, error) {
@@ -192,6 +231,7 @@ func compileToOpts(m *module.Module, p *ir.Program, out string, opts compile.Com
 
 // BuildOpts configures `ovid build`.
 type BuildOpts struct {
+	Target        string
 	Out           string
 	VerifyElide   bool
 	VerifyTimeout int // per-VC Z3 timeout in ms (0 = default 2000ms)
@@ -204,9 +244,25 @@ func Build(dir, out string, w io.Writer) int {
 	return BuildWith(dir, BuildOpts{Out: out}, w)
 }
 
-// BuildWith compiles a module with optional passes and writes the ELF binary
+// BuildWith compiles a module with optional passes and writes the executable
 // and JSON build receipt.
 func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
+	var builder compile.PortableBuilder
+	defer builder.Close()
+	return buildWith(dir, opts, w, &builder)
+}
+
+func buildWith(dir string, opts BuildOpts, w io.Writer, builder *compile.PortableBuilder) int {
+	target, suffix, err := compile.Target(opts.Target)
+	if err != nil {
+		return fail(w, "compile", err.Error(), "")
+	}
+	if runtime.GOOS == "wasip1" && target != "linux/amd64" {
+		return fail(w, "compile", "portable targets require a host with private build directories and process support", "")
+	}
+	if target != "linux/amd64" && opts.VerifyElide {
+		return fail(w, "compile", "--verify-elide requires linux/amd64", "")
+	}
 	m, err := loadBuild(dir)
 	if err != nil {
 		return fail(w, "load", err.Error(), "")
@@ -219,9 +275,20 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 	}
 	out := opts.Out
 	if out == "" {
-		out = DefaultOut(m)
+		out = DefaultOut(m) + suffix
 	}
 	prog := serveProgram(m.Prog)
+	if target != "linux/amd64" {
+		bin, err := builder.Compile(prog, target)
+		if err == nil {
+			err = module.ReplaceFile(out, bin, 0755)
+		}
+		if err != nil {
+			return fail(w, "compile", err.Error(), "")
+		}
+		emit(w, map[string]any{"ok": true, "output": out, "bytes": len(bin), "target": target})
+		return ExitOK
+	}
 	var cOpts compile.CompileOpts
 	var elideReceipt map[string]any
 	if opts.VerifyElide {
@@ -265,15 +332,15 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 			return fail(w, "write", err.Error(), "WASI cannot overwrite an existing output. Choose a fresh -o path or remove the existing output first")
 		}
 	}
-	if errors.Is(err, module.ErrProtectedOutput) {
-		return fail(w, "unsupported_host", err.Error(), "build on a Linux or macOS host")
-	}
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
 	}
 	// syscalls: every system call the program can make, so that a sandbox
 	// can allow those and no others.
 	r := map[string]any{"ok": true, "output": out, "bytes": len(o.Bin), "syscalls": o.Syscalls}
+	if opts.Target != "" {
+		r["target"] = target
+	}
 	if o.SyscallsUnknown > 0 {
 		r["syscalls_unknown"] = o.SyscallsUnknown
 	}

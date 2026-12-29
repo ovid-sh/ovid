@@ -20,6 +20,68 @@ func TestSelfHostFetchParity(t *testing.T) {
 		t.Fatalf("build self-hosted compiler exit=%d:\n%s", code, buildOut.String())
 	}
 	needExec(t)
+	// Force unlink to fail after the writer has claimed its marker, without
+	// restricting the manifest replacement or depending on user privileges.
+	for _, client := range []string{"go", "self"} {
+		t.Run("cleanup_"+client, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, ".ovid-write.lock")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := os.Remove(marker); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := os.Mkdir(marker, 0700); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := os.WriteFile(filepath.Join(marker, "keep"), nil, 0600); err != nil {
+					t.Error(err)
+					return
+				}
+				fmt.Fprint(w, "package ext/math\nfunc One() i64 { return 1 }\n")
+			}))
+			defer srv.Close()
+			manifest := filepath.Join(dir, "ovid.mod")
+			if err := os.WriteFile(manifest, []byte("module demo\nentry demo\nfetch ext/math "+srv.URL+"/math.ov\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if client == "go" {
+				if Fetch(dir, FetchOpts{Pin: true}, &out) != ExitFail {
+					t.Fatal(out.String())
+				}
+			} else {
+				cmd := exec.Command(self, "fetch", dir, "--pin")
+				cmd.Stdout = &out
+				if cmd.Run() == nil {
+					t.Fatal(out.String())
+				}
+			}
+			result := lastJSONObj(t, out.Bytes())
+			if result["error"] != "lock_cleanup" || !strings.Contains(out.String(), marker) || !strings.Contains(out.String(), "Do not replay") {
+				t.Fatal(out.String())
+			}
+			if data, err := os.ReadFile(manifest); err != nil || !bytes.Contains(data, []byte("sha256:")) {
+				t.Fatalf("pin not committed: %s %v %s", data, err, out.String())
+			}
+		})
+	}
+
+	t.Run("read_only_marker", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can write read-only directories")
+		}
+		dir := mkmod(t, map[string]string{})
+		if err := os.Chmod(dir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0755)
+		out, err := exec.Command(self, "fetch", dir, "--pin", "--offline").CombinedOutput()
+		if err == nil || lastJSONObj(t, out)["error"] != "lock" || !strings.Contains(string(out), ".ovid-write.lock errno 13") {
+			t.Fatalf("missing marker creation error: %s", out)
+		}
+	})
 
 	mathSrc := "package ext/math\n\nfunc One() i64 { return 1 }\n"
 	mathSum := shaHexString(mathSrc)

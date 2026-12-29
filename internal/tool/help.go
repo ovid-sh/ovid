@@ -60,7 +60,7 @@ Change code (or edit the .ov files directly; both are fine):
   ovid rename <id|name> <new>  rename a decl and all its uses
   ovid move <id|name>... <pkg> move funcs/types/consts to another package
 
-Also: ovid build [-o out] [--verify-elide], ovid dump (program as JSON), ovid version
+Also: ovid build [--target platform] [-o out] [--verify-elide], ovid dump (program as JSON), ovid version
 (commit and binary hash: which ovid is this?), ovid help <topic>.
 All commands take -C <dir> (default: the module containing the cwd).
 
@@ -292,10 +292,15 @@ ovid check [--facts]
   One {"fact":"error"} line per problem: code, message, id, file, line, col,
   end_line, end_col, source, and when known expected, got, hint. Summary
   last: {"fact":"summary","ok",errors,packages,funcs,revision,ms}.
-ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
+ovid build [--target platform] [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
                              default out: <module>/bin/<module name>;
                              _test.ov files are left out (so for run)
-  {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
+  --target linux (default, amd64), windows (amd64), macos (arm64), or wasm
+  (wasip1/wasm). Also linux/arm64, windows/arm64, darwin/amd64. An explicit
+  target adds target to the receipt. Windows and WASI default to .exe and
+  .wasm suffixes. Except on linux/amd64, builds use Go 1.27.5+ on PATH, omit
+  syscalls and reject --verify-elide. Sockets and fork return ENOSYS.
+  Linux amd64 {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
   program can make (reachable from main, plus startup's mmap, exit, write),
   enough to run it under a filter that allows nothing else. With
   --verify-elide, runs Z3 on reachable functions and omits proved redundant
@@ -518,14 +523,20 @@ the per-VC solver timeout, --z3 picks the z3 binary).
 --dry-run leaves source files unchanged and fails (ok:false, exit 1)
 if the change would add errors. Loading may populate .ovid/cache and
 --verify may update the verification cache even during a dry run.
-Writers (edit, rename, move) take a lock on ovid.mod. If another holds it,
+All writers must use updated clients, even on Unix. Writers exclusively
+create .ovid-write.lock in the module root. If another holds it,
 one {"fact":"waiting","for":"lock"} line is printed, and after 10s
 (OVID_LOCK_TIMEOUT=30s, 500ms, 0 changes it) the command fails with
-lock_timeout, writing nothing.
+lock_timeout, writing nothing. Ctrl-C or SIGTERM requests cancellation
+before publication. A batch already being published finishes under lock.
+A final lock_cleanup error means the marker could not be removed. Check
+for active writers on every host before removing it. Changes may already
+be committed. Reread the module and replan instead of replaying the command.
 Writing the files is the last step and is not atomic across files: they
 are renamed into place one by one. A "write" failure lists written_files
 (new text) and unwritten_files (an existing file's old text, or a new
-file still absent). Do not replay the edit: read the module again (its
+file still absent). If recovery_file is present, inspect the paths in
+message and recover that file. Do not replay the edit. Read the module again (its
 revision, outline, show) and plan the rest from what is there, since an
 insert or append that reached its file would land twice.
 `

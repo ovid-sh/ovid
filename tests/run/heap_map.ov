@@ -1,0 +1,22 @@
+// A Map outside Alloc's chain must survive a reset of the heap.
+package demo
+import ovid/io
+
+func main(io *ovid/io.Cap) i64 {
+  var m *ovid/io.HeapMark = ovid/io.MarkHeap(io)
+  var first i64 = ovid/io.Map(1)
+  var p i64 = ovid/io.Alloc(io, ovid/io.HEAPCHUNK)
+  var last i64 = ovid/io.Map(1)
+  if (first & 4095) != 0 || (p & 7) != 0 || (last & 4095) != 0 {
+    return 1
+  }
+  store8(first, 11)
+  store8(last, 22)
+  if ovid/io.ResetHeap(io, m) != 0 {
+    return 2
+  }
+  if load8(first) != 11 || load8(last) != 22 {
+    return 3
+  }
+  return 0
+}

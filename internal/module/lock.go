@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,11 @@ import (
 )
 
 var ErrLockUnsupported = errors.New("module writes require file locking, unavailable on this host")
+
+// LockWait waits for exclusive access. Callers must check the release error.
+func LockWait(dir string, timeout time.Duration, waiting func(string)) (func() error, error) {
+	return LockWaitContext(context.Background(), dir, timeout, waiting)
+}
 
 // DefaultLockTimeout is how long a writer waits for another one to release
 // the module lock before it gives up.
@@ -33,7 +39,7 @@ func LockTimeout() (time.Duration, error) {
 // LockTimeoutError is returned when another process held the lock for the
 // whole wait.
 type LockTimeoutError struct {
-	Path   string // the locked file, ovid.mod
+	Path   string // the manifest or shared marker
 	Waited time.Duration
 }
 

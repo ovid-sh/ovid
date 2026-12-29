@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -85,13 +86,14 @@ func TestWriteFilesFailsBeforePublishing(t *testing.T) {
 func TestWriteFilesFailsAtTheSecondRename(t *testing.T) {
 	a, b, files := writeFixture(t)
 	n := 0
+	oldRename := renameFile
 	renameFile = func(from, to string) error {
 		if n++; n == 2 {
 			return errors.New("injected")
 		}
-		return os.Rename(from, to)
+		return oldRename(from, to)
 	}
-	t.Cleanup(func() { renameFile = os.Rename })
+	t.Cleanup(func() { renameFile = oldRename })
 	done, err := WriteFiles(files, 0)
 	if err == nil || !reflect.DeepEqual(done, []string{a}) {
 		t.Fatalf("done %v, err %v", done, err)
@@ -114,6 +116,28 @@ func TestWriteFilesFailsAtTheDirectorySync(t *testing.T) {
 	}
 	if read(t, a) != "new A" || read(t, b) != "new B" {
 		t.Fatal("not all files have their new text")
+	}
+	noTemps(t, filepath.Dir(a))
+}
+
+func TestCancelBeforeAndDuringPublication(t *testing.T) {
+	a, b, files := writeFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if written, err := WriteFilesContext(ctx, files, 0); !errors.Is(err, context.Canceled) || len(written) != 0 || read(t, a) != "old" || read(t, b) != "old" {
+		t.Fatalf("before: %v %v", written, err)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	publish := renameFile
+	defer func() { renameFile = publish }()
+	renameFile = func(from, to string) error {
+		err := publish(from, to)
+		cancel()
+		return err
+	}
+	if written, err := WriteFilesContext(ctx, files, 0); err != nil || len(written) != 2 || read(t, a) != "new A" || read(t, b) != "new B" {
+		t.Fatalf("during: %v %v", written, err)
 	}
 	noTemps(t, filepath.Dir(a))
 }
