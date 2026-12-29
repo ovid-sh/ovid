@@ -3,6 +3,7 @@ package module
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -29,6 +30,9 @@ func TestDocStart(t *testing.T) {
 }
 
 func TestWriteFiles(t *testing.T) {
+	if !sourceWritesSupported {
+		t.Skip("this host rejects source writes before publication")
+	}
 	d := t.TempDir()
 	a, b := filepath.Join(d, "a.ov"), filepath.Join(d, "p", "b.ov")
 	if err := os.WriteFile(a, []byte("old"), 0o600); err != nil {
@@ -42,7 +46,9 @@ func TestWriteFiles(t *testing.T) {
 			t.Fatalf("%s = %q", p, got)
 		}
 	}
-	if st, _ := os.Stat(a); st.Mode().Perm() != 0o600 {
+	if st, err := os.Stat(a); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v; want the existing 0600 kept", st.Mode())
 	}
 	// No temp file is left behind.
@@ -57,6 +63,9 @@ func TestWriteFiles(t *testing.T) {
 }
 
 func TestReplaceFile(t *testing.T) {
+	if runtime.GOOS == "wasip1" {
+		t.Skip("this host cannot replace existing build outputs")
+	}
 	d := t.TempDir()
 	p := filepath.Join(d, "bin", "out")
 	for _, want := range []string{"first", "second"} {
@@ -67,7 +76,9 @@ func TestReplaceFile(t *testing.T) {
 			t.Fatalf("%s = %q", p, got)
 		}
 	}
-	if st, _ := os.Stat(p); st.Mode().Perm() != 0o755 {
+	if st, err := os.Stat(p); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && st.Mode().Perm() != 0o755 {
 		t.Fatalf("mode %v", st.Mode())
 	}
 	if ents, _ := os.ReadDir(filepath.Dir(p)); len(ents) != 1 {
@@ -133,5 +144,19 @@ func TestStoreStmts(t *testing.T) {
 		if l := m.Index()[id]; l == nil || l.Kind != "expr" {
 			t.Errorf("%s: want an expr, got %+v", id, l)
 		}
+	}
+}
+
+// WASI commonly mounts the module directly at /.
+func TestOverlayAtVolumeRoot(t *testing.T) {
+	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	m := &Module{Root: root, modSrc: []byte("module demo\nentry demo\n")}
+	file := filepath.Join(root, "demo", "new.ov")
+	after, err := m.WithOverlay(map[string][]byte{file: []byte("package demo\nfunc Sum() i64 { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Files) != 1 || after.Files[0].Abs != file {
+		t.Fatalf("missing overlay %s", file)
 	}
 }
