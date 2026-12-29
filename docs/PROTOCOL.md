@@ -190,9 +190,9 @@ below. Codes:
 | `usage` | bad flags or arguments (exit 64) | |
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
-| `unsupported_host` | the host cannot protect staged output or lock an existing module for writing | |
+| `unsupported_host` | the module exists but this host cannot lock it for writing | |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the locked `ovid.mod`), `waited_ms` |
-| `write` | writing a checked edit failed (see When a write fails), or the WASI build destination already exists | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (the files not replaced: one that existed keeps its old text, one the edit would create is still absent) |
+| `write` | writing a checked edit failed (see When a write fails), or the WASI build destination already exists | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
 | `check` | an edit would add check errors (or leave any, with `--require-clean`); nothing was written | `errors`, `errors_before`; the new diagnostics precede it |
 | `stale` | exit 2. An `expect` hash no longer matches, or the module `revision` moved, or a file changed on disk while the edit ran (or one it would create appeared) | `id`, `hash`, `text` (the current source), `decl`, `decl_hash`; `revision` for a revision guard; `id`, `copies` (as for `ambiguous_id`) when no copy of a duplicated id has the hash |
@@ -482,10 +482,17 @@ failure can come after some files, or all of them, have their new text:
   one that existed keeps its old text, and one the edit would have created
   (a `move` to a new package, an `append` into a new file) is still
   absent. A rename that failed leaves both lists as far as it got.
+- On Windows, replacement keeps a temporary backup of the original.
+  If restoration fails or the destination state is uncertain, `recovery_file`
+  identifies the affected path outside both lists. Inspect the destination,
+  backup and staging paths in `message` and recover the file. Do not replay
+  the original edit. Reread the module and plan only the remaining changes
+  because earlier files may already contain the edits. If only backup
+  cleanup failed, the destination is already in `written_files`.
 - A directory sync that failed lists every file in `written_files` and
   none in `unwritten_files`: the new text is in place, and the renames may
   not survive a crash of the machine.
-- Temp files that were not renamed are removed. A process killed between
+- Unused temp files are removed unless needed for recovery. A process killed between
   renames leaves its temp files (`.NAME.*.ovid-tmp`) and the partial
   state, with no receipt.
 
@@ -509,7 +516,10 @@ writer that finds the lock held prints one
 line and keeps trying for up to 10 s (`OVID_LOCK_TIMEOUT`, a Go duration
 such as `30s`, `500ms`, or `0` for no wait, changes it; a value that does
 not parse is a `usage` error), then fails with `lock_timeout`. Files
-are written to temp files, fsynced, and renamed into place. A write still
+are written to temp files, fsynced, and renamed into place. Windows
+stages source with a user-only ACL and uses `ReplaceFileW` to retain the
+existing file's DACL. New files keep the private ACL and use a write-through
+move. Windows does not provide directory fsync. A write still
 starts from what the command read: an agent that read a node before another
 agent changed it is caught by `expect` (exit 2), not by the lock.
 

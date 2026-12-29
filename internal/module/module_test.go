@@ -46,7 +46,9 @@ func TestWriteFiles(t *testing.T) {
 			t.Fatalf("%s = %q", p, got)
 		}
 	}
-	if st, _ := os.Stat(a); st.Mode().Perm() != 0o600 {
+	if st, err := os.Stat(a); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v; want the existing 0600 kept", st.Mode())
 	}
 	// No temp file is left behind.
@@ -61,7 +63,7 @@ func TestWriteFiles(t *testing.T) {
 }
 
 func TestReplaceFile(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "wasip1" {
+	if runtime.GOOS == "wasip1" {
 		t.Skip("this host cannot replace existing build outputs")
 	}
 	d := t.TempDir()
@@ -74,7 +76,9 @@ func TestReplaceFile(t *testing.T) {
 			t.Fatalf("%s = %q", p, got)
 		}
 	}
-	if st, _ := os.Stat(p); st.Mode().Perm() != 0o755 {
+	if st, err := os.Stat(p); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && st.Mode().Perm() != 0o755 {
 		t.Fatalf("mode %v", st.Mode())
 	}
 	if ents, _ := os.ReadDir(filepath.Dir(p)); len(ents) != 1 {

@@ -265,9 +265,6 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 			return fail(w, "write", err.Error(), "WASI cannot overwrite an existing output. Choose a fresh -o path or remove the existing output first")
 		}
 	}
-	if errors.Is(err, module.ErrProtectedOutput) {
-		return fail(w, "unsupported_host", err.Error(), "build on a Linux or macOS host")
-	}
 	if err != nil {
 		return fail(w, "compile", err.Error(), "")
 	}
