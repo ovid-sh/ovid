@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows.*|TestWriteFailureReceipt|TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestNewSourceAppearsDuringPlanning|TestCommitChecksAllInputs|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestReplaceFile|TestWriteFiles.*)$'
+      - run: go test ./internal/hostfs ./internal/module ./internal/tool -run '^(TestWindows.*|TestSharedModuleLock|TestWriteFailureReceipt|TestHostBuildOutput|TestReadOnlyPlanning|TestPreviewSnapshot|TestPreviewNewFile|TestNewSourceAppearsDuringPlanning|TestCommitChecksAllInputs|TestAppendPreviewSnapshot|TestUnsupportedPrivateStaging|TestSourceWriteGuard|TestOverlayAtVolumeRoot|TestReplaceFile|TestWriteFiles.*)$'
 
   macos:
     runs-on: macos-latest

@@ -191,7 +191,8 @@ below. Codes:
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
 | `unsupported_host` | the module exists but this host cannot lock it for writing | |
-| `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the locked `ovid.mod`), `waited_ms` |
+| `lock_cleanup` | the writer could not remove its marker after the command. Changes may already be committed | `message` includes the marker path |
+| `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the manifest or shared lock file), `waited_ms` |
 | `write` | writing a checked edit failed (see When a write fails), or the WASI build destination already exists | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
 | `syntax` | the module does not parse; refs, rename, and move need a parsed module | edit: `op`, `file`, `line`, `col` of the op whose text broke it |
 | `check` | an edit would add check errors (or leave any, with `--require-clean`); nothing was written | `errors`, `errors_before`; the new diagnostics precede it |
@@ -503,15 +504,31 @@ the rest from what is there, with fresh ids and hashes.
 
 ## Concurrency
 
+Commands that edit existing source or pin dependencies hold an exclusive
+module lock for the whole read-plan-check-write. Unix and Windows writers exclusively
+create `.ovid-write.lock` in the module root and remove it on release.
+This requires atomic exclusive creation across all clients sharing that
+directory. **All writers must use updated clients, even on Unix alone.**
+Unix also takes a flock on `ovid.mod`, but `fetch --pin` replaces the
+manifest. A legacy writer waiting on the old inode can then acquire its
+lock while another writer holds the new inode and the shared marker. If a
+writer crashes, remove a stale marker only after checking that no writer
+is active on **any** host. A timeout never removes another writer's marker.
+The self-hosted CLI fails immediately on marker contention.
+
+An interrupted writer may leave a stale marker behind.
+If releasing the marker fails, both CLIs exit with failure and append a
+final `lock_cleanup` error, even after a successful write receipt. Keep
+the earlier receipt. Check for active writers on all hosts before removing
+a stale marker. Reread the module and plan any remaining changes. Do not
+replay the original command.
+
 Dry runs skip the write lock, leave source files unchanged and can see
 concurrent changes. Loading dependencies may populate `.ovid/cache`.
 An `edit --dry-run --verify` may also update the verification cache.
 Hosts without locking support (including WASI Preview 1) report `load` for
 a missing module and `unsupported_host` for a guarded write to a module.
-
-Commands that edit source or pin dependencies take an exclusive lock on `ovid.mod` (flock, on
-Unix) for the whole read-plan-check-write, so writers are serialized. A
-writer that finds the lock held prints one
+A Go CLI writer that finds the lock held prints one
 `{"fact":"waiting","for":"lock","file":PATH,"timeout_ms":N,"message":TEXT}`
 line and keeps trying for up to 10 s (`OVID_LOCK_TIMEOUT`, a Go duration
 such as `30s`, `500ms`, or `0` for no wait, changes it; a value that does
@@ -528,7 +545,7 @@ agent changed it is caught by `expect` (exit 2), not by the lock.
 `ovid fetch [dir] [--pin] [--verify] [--offline]` resolves every `fetch`
 directive declared in `ovid.mod` (in source order) into `.ovid/cache/<sha256>.ov`.
 `--pin` and `--verify` cannot be combined (`"error":"usage"`, exit 64).
-Under `--pin`, `ovid fetch` takes the exclusive `ovid.mod` flock before
+Under `--pin`, `ovid fetch` takes the module lock before
 reading and atomically rewrites `ovid.mod` to append `sha256:<hex>` to any
 unpinned entry while preserving comments and line endings; `--verify`
 requires every entry to already have a pin; `--offline` reads strictly from

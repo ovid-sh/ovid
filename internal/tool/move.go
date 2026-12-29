@@ -20,12 +20,7 @@ import (
 // files gain the imports they now need. Like rename, it refuses a change
 // that adds check errors.
 func Move(dir, q, to, file string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, dryRun, w)
-	if unlock == nil {
-		return code
-	}
-	defer unlock()
-	return move(dir, q, to, file, dryRun, w)
+	return MoveMany(dir, []string{q}, to, file, dryRun, w)
 }
 
 // move is Move with the module lock already held.
@@ -370,12 +365,12 @@ func pkgsUsed(l *module.Loc) []string {
 // see earlier ones, and checked; only when every one has passed are the
 // files they changed written, together, by one module.WriteFiles. A dry
 // run writes nothing at all.
-func MoveMany(dir string, qs []string, to, file string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, dryRun, w)
-	if unlock == nil {
+func MoveMany(dir string, qs []string, to, file string, dryRun bool, w io.Writer) (exit int) {
+	writer, code := lockModule(dir, dryRun, w)
+	if writer == nil {
 		return code
 	}
-	defer unlock()
+	defer writer.finish(w, &exit)
 	if len(qs) == 1 {
 		return move(dir, qs[0], to, file, dryRun, w)
 	}
