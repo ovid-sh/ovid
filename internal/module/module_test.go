@@ -152,7 +152,7 @@ func TestOverlayAtVolumeRoot(t *testing.T) {
 	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
 	m := &Module{Root: root, modSrc: []byte("module demo\nentry demo\n")}
 	file := filepath.Join(root, "demo", "new.ov")
-	after, err := m.WithOverlay(map[string][]byte{file: []byte("package demo\nfunc Sum() i64 { return 1 }\n")})
+	after, err := m.WithOverlay(t.Context(), map[string][]byte{file: []byte("package demo\nfunc Sum() i64 { return 1 }\n")})
 	if err != nil {
 		t.Fatal(err)
 	}

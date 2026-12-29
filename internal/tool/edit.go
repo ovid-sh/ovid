@@ -2,6 +2,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,9 +259,9 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
 		return code
 	}
 	defer writer.finish(w, &exit)
-	m, err := load(dir)
-	if err != nil {
-		return fail(w, "load", err.Error(), "")
+	m, code := loadForWrite(writer.ctx, dir, nil, w)
+	if m == nil {
+		return code
 	}
 	if o.Revision != "" {
 		if req.Revision != "" && req.Revision != o.Revision {
@@ -299,7 +300,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
 	case o.AllowBroken:
 		guard = guardNone
 	}
-	p, code := planSplices(w, m, sps, req.Ops, guard, o.Show, nil)
+	p, code := planSplices(writer.ctx, w, m, sps, req.Ops, guard, o.Show, nil)
 	if p == nil {
 		return code
 	}
@@ -308,14 +309,14 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
 			p.after.writeDiags(w)
 			return fail(w, "verify", "cannot verify a module with check errors; nothing was written", "fix the check errors or drop --verify")
 		}
-		vsummary, code := verifyEdit(w, p.after.m, sps, o)
+		vsummary, code := verifyEdit(writer.ctx, w, p.after.m, sps, o)
 		if code != ExitOK {
 			return code
 		}
 		p.res["verify"] = vsummary
 	}
 	if !o.DryRun {
-		if code := commitFiles(w, p.m, p.loaded, p.overlay); code != ExitOK {
+		if code := commitFiles(writer.ctx, w, p.m, p.loaded, p.overlay); code != ExitOK {
 			return code
 		}
 	}
@@ -323,13 +324,13 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) (exit int) {
 }
 
 // applySplices applies text splices, reparses, checks, and writes.
-func applySplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
-	p, code := planSplices(w, m, sps, ops, guard, show, extra)
+func applySplices(ctx context.Context, w io.Writer, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
+	p, code := planSplices(ctx, w, m, sps, ops, guard, show, extra)
 	if p == nil {
 		return code
 	}
 	if !dryRun {
-		if code := commitFiles(w, p.m, p.loaded, p.overlay); code != ExitOK {
+		if code := commitFiles(ctx, w, p.m, p.loaded, p.overlay); code != ExitOK {
 			return code
 		}
 	}
@@ -377,7 +378,7 @@ func staleFile(w io.Writer, path string) int {
 // since loaded (the source the plan was made from) was read. A file loaded
 // does not have is one the plan creates, so it must not exist yet. It
 // returns ExitOK, or writes why not and returns the exit code.
-func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte) int {
+func commitFiles(ctx context.Context, w io.Writer, m *module.Module, loaded, files map[string][]byte) int {
 	// Other editors do not take the module lock. Even an untouched
 	// source or manifest change can invalidate the checked result.
 	changed, err := m.ChangedOnDisk()
@@ -403,7 +404,10 @@ func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte)
 			return staleFile(w, rel(m, abs))
 		}
 	}
-	if done, err := module.WriteFiles(files, 0); err != nil {
+	if done, err := module.WriteFilesContext(ctx, files, 0); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fail(w, "canceled", err.Error(), "")
+		}
 		emit(w, writeFailure(m, paths, done, err))
 		return ExitFail
 	}
@@ -465,7 +469,7 @@ func checkNewSource(w io.Writer, m *module.Module, abs string) int {
 
 // planSplices applies splices to m's sources in memory, reparses, and
 // checks the result against the same snapshot, even during lock-free previews.
-func planSplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
+func planSplices(ctx context.Context, w io.Writer, m *module.Module, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
 	loaded := map[string][]byte{}
 	for _, f := range m.Files {
 		if f.Abs != "" {
@@ -535,7 +539,10 @@ func planSplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, gua
 	// manifest and source bytes needed by WithOverlay.
 	before := runCheck(m).diags
 	m.Release()
-	nm, err := m.WithOverlay(overlay)
+	nm, err := m.WithOverlay(ctx, overlay)
+	if ctx.Err() != nil {
+		return nil, fail(w, "canceled", ctx.Err().Error(), "")
+	}
 	if err != nil {
 		return nil, fail(w, "load", err.Error(), "")
 	}

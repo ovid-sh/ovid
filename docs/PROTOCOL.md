@@ -191,6 +191,7 @@ below. Codes:
 | `load` | no `ovid.mod` above the directory, a module unreadable, or a bad `ovid.mod` (a `std` line is no longer accepted) | |
 | `read` | an edit file or a module file could not be read | |
 | `unsupported_host` | the module exists but this host cannot lock it for writing | |
+| `canceled` | the Go CLI stopped before publishing any source or manifest changes | |
 | `lock_cleanup` | the writer could not remove its marker after the command. Changes may already be committed | `message` includes the marker path |
 | `lock_timeout` | another command held the module lock (see Concurrency) for the whole wait; nothing was written | `file` (the manifest or shared lock file), `waited_ms` |
 | `write` | writing a checked edit failed (see When a write fails), or the WASI build destination already exists | edit, rename, move: `written_files` (the files with their new text) and `unwritten_files` (unchanged files), plus `recovery_file` if manual recovery is needed |
@@ -516,7 +517,13 @@ writer crashes, remove a stale marker only after checking that no writer
 is active on **any** host. A timeout never removes another writer's marker.
 The self-hosted CLI fails immediately on marker contention.
 
-An interrupted writer may leave a stale marker behind.
+For guarded writes the Go CLI handles Ctrl-C and SIGTERM cooperatively.
+It cancels lock waits and downloads, stops active `edit --verify` Z3 workers,
+and checks for cancellation before publishing files. It waits for all
+workers to exit before releasing the marker. Once publication begins, it finishes the batch under
+the lock and reports the actual result. A forced kill or crash can still
+require manual marker removal.
+
 If releasing the marker fails, both CLIs exit with failure and append a
 final `lock_cleanup` error, even after a successful write receipt. Keep
 the earlier receipt. Check for active writers on all hosts before removing

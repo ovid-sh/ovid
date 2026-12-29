@@ -5,6 +5,7 @@ package module
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -140,15 +141,20 @@ func Load(dir string) (*Module, error) { return LoadOverlay(dir, nil) }
 
 // LoadBuild is Load without the module's _test.ov files: the program that
 // build and run compile, so an error in a test cannot stop them.
-func LoadBuild(dir string) (*Module, error) { return load(dir, nil, true) }
+func LoadBuild(dir string) (*Module, error) { return load(context.Background(), dir, nil, true) }
 
 // LoadOverlay is Load with some files replaced by in-memory contents, keyed
 // by absolute path. Overlay files that do not exist on disk are added.
 func LoadOverlay(dir string, overlay map[string][]byte) (*Module, error) {
-	return load(dir, overlay, false)
+	return LoadOverlayContext(context.Background(), dir, overlay)
 }
 
-func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) {
+// LoadOverlayContext lets writers cancel dependency downloads during planning.
+func LoadOverlayContext(ctx context.Context, dir string, overlay map[string][]byte) (*Module, error) {
+	return load(ctx, dir, overlay, false)
+}
+
+func load(ctx context.Context, dir string, overlay map[string][]byte, noTests bool) (*Module, error) {
 	root, err := Find(dir)
 	if err != nil {
 		return nil, err
@@ -157,17 +163,17 @@ func load(dir string, overlay map[string][]byte, noTests bool) (*Module, error) 
 	if err != nil {
 		return nil, err
 	}
-	return parseModule(root, modSrc, noTests, nil, overlay)
+	return parseModule(ctx, root, modSrc, noTests, nil, overlay)
 }
 
 // WithOverlay reparses the loaded manifest and local sources with the edits
 // applied. Files added, changed or removed on disk cannot affect the check.
 // The source bytes are retained even after Release.
-func (m *Module) WithOverlay(overlay map[string][]byte) (*Module, error) {
-	return parseModule(m.Root, m.modSrc, m.noTests, m, overlay)
+func (m *Module) WithOverlay(ctx context.Context, overlay map[string][]byte) (*Module, error) {
+	return parseModule(ctx, m.Root, m.modSrc, m.noTests, m, overlay)
 }
 
-func parseModule(root string, modSrc []byte, noTests bool, snapshot *Module, overlay map[string][]byte) (*Module, error) {
+func parseModule(ctx context.Context, root string, modSrc []byte, noTests bool, snapshot *Module, overlay map[string][]byte) (*Module, error) {
 	m := &Module{Root: root, Std: map[string]bool{}, noTests: noTests, modSrc: modSrc}
 	fetches := map[string]FetchSpec{}
 	for _, ln := range strings.Split(string(modSrc), "\n") {
@@ -279,7 +285,7 @@ func parseModule(root string, modSrc []byte, noTests bool, snapshot *Module, ove
 		sort.Strings(need)
 		for _, pk := range need {
 			if spec, ok := fetches[pk]; ok {
-				src, err := fetchPackage(root, spec)
+				src, _, _, err := ResolveFetchContext(ctx, root, spec, false)
 				if err != nil {
 					return nil, err
 				}
@@ -382,7 +388,7 @@ func (m *Module) Reload() (*Module, error) {
 	} else if root != m.Root {
 		return nil, fmt.Errorf("%s is no longer a module: its ovid.mod is gone", m.Root)
 	}
-	return load(m.Root, nil, m.noTests)
+	return load(context.Background(), m.Root, nil, m.noTests)
 }
 
 func exists(p string) bool {

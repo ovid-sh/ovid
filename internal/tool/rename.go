@@ -45,9 +45,9 @@ func Rename(dir, q, to, name string, dryRun bool, w io.Writer) (exit int) {
 		return code
 	}
 	defer writer.finish(w, &exit)
-	m, err := load(dir)
-	if err != nil {
-		return fail(w, "load", err.Error(), "")
+	m, code := loadForWrite(writer.ctx, dir, nil, w)
+	if m == nil {
+		return code
 	}
 	if len(m.Errors) > 0 {
 		(&checked{m: m, diags: m.Errors}).writeDiags(w)
@@ -142,7 +142,7 @@ func Rename(dir, q, to, name string, dryRun bool, w io.Writer) (exit int) {
 			return fail(w, "std", "a use sits in a shipped package", "")
 		}
 	}
-	return applySplices(w, m, sps, nil, dryRun, guardNoWorse, false,
+	return applySplices(writer.ctx, w, m, sps, nil, dryRun, guardNoWorse, false,
 		map[string]any{"from": t.ID, "to": to, "edits": len(sps), "refs": len(rs), "id": renamedID(t, old, to), "doc": doc})
 }
 

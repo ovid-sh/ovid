@@ -96,7 +96,7 @@ func TestPreviewSnapshot(t *testing.T) {
 		}
 	}
 	var b bytes.Buffer
-	p, code := planSplices(&b, m, sp, []EditOp{op}, guardClean, false, nil)
+	p, code := planSplices(t.Context(), &b, m, sp, []EditOp{op}, guardClean, false, nil)
 	if code != ExitOK || p == nil {
 		t.Fatal(b.String())
 	}
@@ -141,7 +141,7 @@ func TestNewSourceAppearsDuringPlanning(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b bytes.Buffer
-	_, code := planSplices(&b, m, sp, []EditOp{op}, guardClean, false, nil)
+	_, code := planSplices(t.Context(), &b, m, sp, []EditOp{op}, guardClean, false, nil)
 	if code != ExitStale || last(t, b.String())["error"] != "stale" {
 		t.Fatalf("got %d %s", code, b.String())
 	}
@@ -164,7 +164,7 @@ func TestCommitChecksAllInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			var b bytes.Buffer
-			code := commitFiles(&b, m, map[string][]byte{file: []byte(main)}, map[string][]byte{file: []byte(main + "\n")})
+			code := commitFiles(t.Context(), &b, m, map[string][]byte{file: []byte(main)}, map[string][]byte{file: []byte(main + "\n")})
 			if code != ExitStale || last(t, b.String())["error"] != "stale" {
 				t.Errorf("got %d %s", code, b.String())
 			}

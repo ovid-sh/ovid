@@ -522,7 +522,9 @@ All writers must use updated clients, even on Unix. Writers exclusively
 create .ovid-write.lock in the module root. If another holds it,
 one {"fact":"waiting","for":"lock"} line is printed, and after 10s
 (OVID_LOCK_TIMEOUT=30s, 500ms, 0 changes it) the command fails with
-lock_timeout, writing nothing. A final lock_cleanup error means the marker could not be removed. Check
+lock_timeout, writing nothing. Ctrl-C or SIGTERM requests cancellation
+before publication. A batch already being published finishes under lock.
+A final lock_cleanup error means the marker could not be removed. Check
 for active writers on every host before removing it. Changes may already
 be committed. Reread the module and replan instead of replaying the command.
 Writing the files is the last step and is not atomic across files: they

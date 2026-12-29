@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"io"
 	"path/filepath"
 
@@ -22,12 +23,14 @@ func Fetch(dir string, o FetchOpts, w io.Writer) (exit int) {
 		_ = fail(w, "usage", "--pin and --verify cannot be combined", "")
 		return ExitUsage
 	}
+	ctx := context.Background()
 	if o.Pin {
 		writer, code := lockModule(dir, false, w)
 		if writer == nil {
 			return code
 		}
 		defer writer.finish(w, &exit)
+		ctx = writer.ctx
 	}
 	root, err := module.Find(dir)
 	if err != nil {
@@ -51,7 +54,10 @@ func Fetch(dir string, o FetchOpts, w io.Writer) (exit int) {
 			errs++
 			continue
 		}
-		data, sha, fromCache, ferr := module.ResolveFetch(root, spec, o.Offline)
+		data, sha, fromCache, ferr := module.ResolveFetchContext(ctx, root, spec, o.Offline)
+		if ctx.Err() != nil {
+			return fail(w, "canceled", ctx.Err().Error(), "")
+		}
 		if ferr != nil {
 			emit(w, map[string]any{
 				"fact":    "error",
@@ -102,7 +108,10 @@ func Fetch(dir string, o FetchOpts, w io.Writer) (exit int) {
 	if o.Pin && len(toPin) > 0 {
 		newMod, n := module.PinModFetches(modSrc, toPin)
 		pinnedWritten = n
-		if _, werr := module.WriteFiles(map[string][]byte{filepath.Join(root, "ovid.mod"): newMod}, 0); werr != nil {
+		if _, werr := module.WriteFilesContext(ctx, map[string][]byte{filepath.Join(root, "ovid.mod"): newMod}, 0); werr != nil {
+			if werr == context.Canceled {
+				return fail(w, "canceled", werr.Error(), "")
+			}
 			return fail(w, "write", werr.Error(), "")
 		}
 	}
