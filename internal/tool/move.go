@@ -26,7 +26,11 @@ func Move(dir, q, to, file string, dryRun bool, w io.Writer) int {
 
 // move is Move with the module lock already held.
 func move(ctx context.Context, dir, q, to, file string, dryRun bool, w io.Writer) int {
-	p, code := planMove(ctx, dir, q, to, file, nil, w)
+	m, code := loadForWrite(ctx, dir, nil, w)
+	if m == nil {
+		return code
+	}
+	p, code := planMove(ctx, m, q, to, file, w)
 	if p == nil {
 		return code
 	}
@@ -38,17 +42,8 @@ func move(ctx context.Context, dir, q, to, file string, dryRun bool, w io.Writer
 	return p.emit(w, dryRun)
 }
 
-// planMove plans the move of q to package to in memory, over the files in
-// base that earlier moves changed, and checks it. On failure it writes why
-// and returns a nil plan.
-func planMove(ctx context.Context, dir, q, to, file string, base map[string][]byte, w io.Writer) (*planned, int) {
-	if dir == "" {
-		dir = "."
-	}
-	m, code := loadForWrite(ctx, dir, base, w)
-	if m == nil {
-		return nil, code
-	}
+// planMove consumes m and returns the checked module for the next move.
+func planMove(ctx context.Context, m *module.Module, q, to, file string, w io.Writer) (*planned, int) {
 	if len(m.Errors) > 0 {
 		(&checked{m: m, diags: m.Errors}).writeDiags(w)
 		return nil, fail(w, "syntax", "fix syntax errors first; move needs a parsed module", "")
@@ -301,7 +296,7 @@ func planMove(ctx context.Context, dir, q, to, file string, base map[string][]by
 	}
 
 	newID := t.ID[:strings.Index(t.ID, ":")+1] + to + "." + name
-	return planSplices(ctx, w, dir, m, base, sps, nil, guardNoWorse, false,
+	return planSplices(ctx, w, m, sps, nil, guardNoWorse, false,
 		map[string]any{"from": t.ID, "to": newID, "file": rel(m, destAbs), "refs": len(rs), "edits": len(sps)})
 }
 
@@ -382,11 +377,15 @@ func MoveMany(dir string, qs []string, to, file string, dryRun bool, w io.Writer
 	}
 	base := map[string][]byte{}   // each changed file's source after the moves so far
 	loaded := map[string][]byte{} // and as it is on disk; a file the moves create has none
-	var plans []*planned
+	original, code := loadForWrite(writer.ctx, dir, nil, w)
+	if original == nil {
+		return code
+	}
+	m := original
 	var receipts []bytes.Buffer // each move's diagnostics and receipt, in order
 	var moved []string
 	for _, q := range qs {
-		p, code := planMove(writer.ctx, dir, q, to, file, base, w)
+		p, code := planMove(writer.ctx, m, q, to, file, w)
 		if p == nil {
 			emit(w, map[string]any{"ok": false, "error": "rolled_back", "message": "move of " + q + " failed; no file was changed",
 				"moved_before_failure": moved})
@@ -394,26 +393,23 @@ func MoveMany(dir string, qs []string, to, file string, dryRun bool, w io.Writer
 		}
 		for abs, src := range p.overlay {
 			if _, again := base[abs]; !again {
-				// No earlier move changed it, so p read it from disk.
+				// The first change to a file uses its original bytes.
 				if was, ok := p.loaded[abs]; ok {
 					loaded[abs] = was
 				}
 			}
 			base[abs] = src
 		}
-		// Its receipt now, while the module it was checked in is here, so
-		// that the next move does not add a tree to the ones kept; it is
-		// printed once the files are written.
+		// Save the receipt before the next move consumes the checked tree.
+		// Emit it only after the entire batch succeeds.
 		var out bytes.Buffer
 		p.emit(&out, dryRun)
-		p.after.m.Release()
-		p.after = nil
+		m = p.after.m
 		receipts = append(receipts, out)
-		plans = append(plans, p)
 		moved = append(moved, q)
 	}
 	if !dryRun {
-		if code := commitFiles(writer.ctx, w, plans[0].m, loaded, base); code != ExitOK {
+		if code := commitFiles(writer.ctx, w, original, loaded, base); code != ExitOK {
 			return code
 		}
 	}

@@ -71,3 +71,106 @@ func TestAppendPreviewSnapshot(t *testing.T) {
 		t.Fatalf("append should use the loaded file: %+v", sp[0])
 	}
 }
+
+func TestPreviewSnapshot(t *testing.T) {
+	files := demo("package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return One() }\n")
+	files["demo/other.ov"] = "package demo\nfunc One() i64 { return 1 }\n"
+	dir := mkmod(t, files)
+	m, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := EditOp{Op: "append", Into: "demo", File: "demo/main.ov", Text: "func Two() i64 { return 2 }"}
+	sp, e := planOp(m, 0, op, false, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// An unrelated writer changes the module between the two checks.
+	for name, src := range map[string]string{
+		"demo/other.ov": "package demo\n",
+		"demo/new.ov":   "package demo\nfunc Two() i64 { return 3 }\n",
+		"ovid.mod":      "invalid\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var b bytes.Buffer
+	p, code := planSplices(t.Context(), &b, m, sp, []EditOp{op}, guardClean, false, nil)
+	if code != ExitOK || p == nil {
+		t.Fatal(b.String())
+	}
+	if _, err := p.after.m.Lookup("Two"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreviewNewFile(t *testing.T) {
+	files := demo("package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return 0 }\n")
+	files["demo/notes.txt"] = "notes"
+	dir := mkmod(t, files)
+	if err := os.Mkdir(filepath.Join(dir, "demo", "dir.ov"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{"notes.txt": "read", "new.txt": "bad_edit", "dir.ov": "read", "new.ov": "check"}
+	if _, err := os.Lstat(filepath.Join(dir, "demo", "MAIN.ov")); err == nil {
+		cases["MAIN.ov"] = "read"
+	}
+	for name, want := range cases {
+		var b bytes.Buffer
+		op := EditOp{Op: "append", Into: "demo", File: "demo/" + name, Text: "func main(io *ovid/io.Cap) i64 { return 1 }"}
+		code := runEdit(dir, &EditReq{Ops: []EditOp{op}}, EditOpts{DryRun: true}, &b)
+		if code != ExitFail || last(t, b.String())["error"] != want {
+			t.Errorf("%s: want %s, got %d %s", name, want, code, b.String())
+		}
+	}
+}
+
+func TestNewSourceAppearsDuringPlanning(t *testing.T) {
+	dir := mkmod(t, demo("package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return 0 }\n"))
+	m, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := EditOp{Op: "append", Into: "demo", File: "demo/new.ov", Text: "func Two() i64 { return 2 }"}
+	sp, e := planOp(m, 0, op, false, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if err := os.WriteFile(filepath.Join(dir, op.File), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	_, code := planSplices(t.Context(), &b, m, sp, []EditOp{op}, guardClean, false, nil)
+	if code != ExitStale || last(t, b.String())["error"] != "stale" {
+		t.Fatalf("got %d %s", code, b.String())
+	}
+}
+
+func TestCommitChecksAllInputs(t *testing.T) {
+	const main = "package demo\nimport ovid/io\nfunc main(io *ovid/io.Cap) i64 { return 0 }\n"
+	for _, name := range []string{"ovid.mod", "demo/other.ov", "demo/new.ov"} {
+		t.Run(name, func(t *testing.T) {
+			files := demo(main)
+			files["demo/other.ov"] = "package demo\n"
+			dir := mkmod(t, files)
+			m, err := load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "demo/main.ov")
+			m.Release()
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("broken\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var b bytes.Buffer
+			code := commitFiles(t.Context(), &b, m, map[string][]byte{file: []byte(main)}, map[string][]byte{file: []byte(main + "\n")})
+			if code != ExitStale || last(t, b.String())["error"] != "stale" {
+				t.Errorf("got %d %s", code, b.String())
+			}
+			if got, err := os.ReadFile(file); err != nil || string(got) != main {
+				t.Fatalf("destination changed: %q %v", got, err)
+			}
+		})
+	}
+}
