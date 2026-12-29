@@ -60,7 +60,7 @@ Change code (or edit the .ov files directly; both are fine):
   ovid rename <id|name> <new>  rename a decl and all its uses
   ovid move <id|name>... <pkg> move funcs/types/consts to another package
 
-Also: ovid build [-o out] [--verify-elide], ovid dump (program as JSON), ovid version
+Also: ovid build [--target platform] [-o out] [--verify-elide], ovid dump (program as JSON), ovid version
 (commit and binary hash: which ovid is this?), ovid help <topic>.
 All commands take -C <dir> (default: the module containing the cwd).
 
@@ -292,10 +292,14 @@ ovid check [--facts]
   One {"fact":"error"} line per problem: code, message, id, file, line, col,
   end_line, end_col, source, and when known expected, got, hint. Summary
   last: {"fact":"summary","ok",errors,packages,funcs,revision,ms}.
-ovid build [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
+ovid build [--target platform] [-o out] [--verify-elide] [--verify-timeout MS|D] [--jobs N] [--no-cache] [--z3 path]
                              default out: <module>/bin/<module name>;
                              _test.ov files are left out (so for run)
-  {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
+  --target linux (default, amd64), linux/arm64, macos (arm64), darwin/amd64.
+  An explicit target adds target to the receipt.
+  Except on linux/amd64, builds use Go 1.27.5+ on PATH, omit
+  syscalls and reject --verify-elide. Sockets and fork return ENOSYS.
+  Linux amd64 {"ok",output,bytes,syscalls}: syscalls lists the system call numbers the
   program can make (reachable from main, plus startup's mmap, exit, write),
   enough to run it under a filter that allows nothing else. With
   --verify-elide, runs Z3 on reachable functions and omits proved redundant
