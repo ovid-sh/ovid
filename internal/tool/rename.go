@@ -142,7 +142,7 @@ func Rename(dir, q, to, name string, dryRun bool, w io.Writer) (exit int) {
 			return fail(w, "std", "a use sits in a shipped package", "")
 		}
 	}
-	return applySplices(writer.ctx, w, dir, m, sps, nil, dryRun, guardNoWorse, false,
+	return applySplices(writer.ctx, w, m, sps, nil, dryRun, guardNoWorse, false,
 		map[string]any{"from": t.ID, "to": to, "edits": len(sps), "refs": len(rs), "id": renamedID(t, old, to), "doc": doc})
 }
 
