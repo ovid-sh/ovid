@@ -252,7 +252,7 @@ func EditOne(dir string, op EditOp, textFrom string, o EditOpts, w io.Writer) in
 }
 
 func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, o.DryRun, w)
 	if unlock == nil {
 		return code
 	}
@@ -298,7 +298,7 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 	case o.AllowBroken:
 		guard = guardNone
 	}
-	p, code := planSplices(w, dir, m, nil, sps, req.Ops, guard, o.Show, nil)
+	p, code := planSplices(w, m, sps, req.Ops, guard, o.Show, nil)
 	if p == nil {
 		return code
 	}
@@ -322,8 +322,8 @@ func runEdit(dir string, req *EditReq, o EditOpts, w io.Writer) int {
 }
 
 // applySplices applies text splices, reparses, checks, and writes.
-func applySplices(w io.Writer, dir string, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
-	p, code := planSplices(w, dir, m, nil, sps, ops, guard, show, extra)
+func applySplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, dryRun bool, guard int, show bool, extra map[string]any) int {
+	p, code := planSplices(w, m, sps, ops, guard, show, extra)
 	if p == nil {
 		return code
 	}
@@ -365,33 +365,41 @@ func (p *planned) emit(w io.Writer, dryRun bool) int {
 	return ExitOK
 }
 
+func staleFile(w io.Writer, path string) int {
+	emit(w, map[string]any{"ok": false, "error": "stale", "message": path + " changed on disk while the edit ran; nothing was written",
+		"hint": "run the edit again; ids and hashes are read fresh each time"})
+	return ExitStale
+}
+
 // commitFiles writes files (new source by absolute path) in one
 // module.WriteFiles, once it is sure that none of them changed on disk
 // since loaded (the source the plan was made from) was read. A file loaded
 // does not have is one the plan creates, so it must not exist yet. It
 // returns ExitOK, or writes why not and returns the exit code.
 func commitFiles(w io.Writer, m *module.Module, loaded, files map[string][]byte) int {
-	// Ovid writers are serialized by the module lock; this catches an
-	// editor or script that changed a file while the edit was planned.
+	// Other editors do not take the module lock. Even an untouched
+	// source or manifest change can invalidate the checked result.
+	changed, err := m.ChangedOnDisk()
+	if len(changed) != 0 {
+		return staleFile(w, changed[0])
+	}
+	if err != nil {
+		return fail(w, "read", err.Error(), "could not verify the module before writing")
+	}
 	var paths []string
 	for abs := range files {
 		paths = append(paths, abs)
 	}
 	sort.Strings(paths)
 	for _, abs := range paths {
-		now, err := os.ReadFile(abs)
-		was, known := loaded[abs]
-		// A file the plan read must read the same; a file it creates must
-		// still be absent: any read of it, even empty, or any error but
-		// "does not exist" means something else got there first.
-		changed := err != nil || string(now) != string(was)
-		if !known {
-			changed = !errors.Is(err, fs.ErrNotExist)
-		}
-		if changed {
-			emit(w, map[string]any{"ok": false, "error": "stale", "message": rel(m, abs) + " changed on disk while the edit ran; nothing was written",
-				"hint": "run the edit again; ids and hashes are read fresh each time"})
-			return ExitStale
+		// Recheck destinations last. A directory or dangling symlink at a
+		// new path may be invisible to the module source walk.
+		if was, known := loaded[abs]; known {
+			if now, err := os.ReadFile(abs); err != nil || !bytes.Equal(now, was) {
+				return staleFile(w, rel(m, abs))
+			}
+		} else if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
+			return staleFile(w, rel(m, abs))
 		}
 	}
 	if done, err := module.WriteFiles(files, 0); err != nil {
@@ -422,11 +430,36 @@ func writeFailure(m *module.Module, paths, done []string, err error) map[string]
 		"hint": "written_files have the new text; unwritten_files were not replaced (an existing file keeps its old text, a new one is still absent); read the module again (its revision, outline, show) before planning anything: replaying the edit could apply it twice"}
 }
 
+// checkNewSource distinguishes a source that appeared after loading from
+// an existing path outside the snapshot, such as a directory or case alias.
+func checkNewSource(w io.Writer, m *module.Module, abs string) int {
+	info, err := os.Lstat(abs)
+	if errors.Is(err, fs.ErrNotExist) {
+		if !strings.HasSuffix(abs, ".ov") {
+			return fail(w, "bad_edit", "new source files must end in .ov", "")
+		}
+		return ExitOK
+	}
+	if err != nil {
+		return fail(w, "read", err.Error(), "")
+	}
+	path := rel(m, abs)
+	if info.Mode().IsRegular() && strings.HasSuffix(abs, ".ov") {
+		// The source walk uses the actual spelling on disk.
+		changed, err := m.ChangedOnDisk()
+		if err != nil {
+			return fail(w, "read", err.Error(), "")
+		}
+		if slices.Contains(changed, path) {
+			return staleFile(w, path)
+		}
+	}
+	return fail(w, "read", path+" already exists outside the loaded sources", "choose a new .ov path or use the exact name of a loaded file")
+}
+
 // planSplices applies splices to m's sources in memory, reparses, and
-// checks the result. base holds the files earlier steps changed in memory
-// (m was loaded over it); the new module is loaded over base and this
-// step's changes. On failure it writes why and returns a nil plan.
-func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]byte, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
+// checks the result against the same snapshot, even during lock-free previews.
+func planSplices(w io.Writer, m *module.Module, sps []*splice, ops []EditOp, guard int, show bool, extra map[string]any) (*planned, int) {
 	loaded := map[string][]byte{}
 	for _, f := range m.Files {
 		if f.Abs != "" {
@@ -449,7 +482,11 @@ func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]by
 		}
 		// Splice the bytes the plan was made from, not a fresh read.
 		old, known := loaded[abs]
-		if !list[0].isNew && !known {
+		if list[0].isNew {
+			if code := checkNewSource(w, m, abs); code != ExitOK {
+				return nil, code
+			}
+		} else if !known {
 			return nil, fail(w, "read", abs+" is not a file of this module", "")
 		}
 		var out []byte
@@ -488,18 +525,11 @@ func planSplices(w io.Writer, dir string, m *module.Module, base map[string][]by
 	}
 	// Of the first check only its diagnostics are needed from here on; let
 	// its result and the tree go before the next module is built, or an
-	// edit costs two modules' memory at its peak. What follows needs only
-	// m's root and sps, loaded, and overlay.
+	// edit costs two modules' memory at its peak. Release retains the
+	// manifest and source bytes needed by WithOverlay.
 	before := runCheck(m).diags
 	m.Release()
-	full := map[string][]byte{}
-	for k, v := range base {
-		full[k] = v
-	}
-	for k, v := range overlay {
-		full[k] = v
-	}
-	nm, err := module.LoadOverlay(dir, full)
+	nm, err := m.WithOverlay(overlay)
 	if err != nil {
 		return nil, fail(w, "load", err.Error(), "")
 	}
@@ -965,8 +995,13 @@ func appendDecl(m *module.Module, i int, p *ir.Package, op EditOp, force bool) (
 		if filepath.ToSlash(filepath.Dir(op.File)) != p.Path {
 			return nil, &editErr{code: "bad_edit", msg: op.File + " is not in package directory " + p.Path}
 		}
-		if b, err := os.ReadFile(abs); err == nil {
-			return []*splice{{op: i, abs: abs, off: len(b), end: len(b), text: sepFor(b) + text + "\n"}}, nil
+		// planSplices applies these offsets to the loaded snapshot. The file
+		// on disk may already have changed during a lock-free preview.
+		for _, f := range m.Files {
+			if f.Abs == abs {
+				n := len(f.Src)
+				return []*splice{{op: i, abs: abs, off: n, end: n, text: sepFor(f.Src) + text + "\n"}}, nil
+			}
 		}
 		return []*splice{{op: i, abs: abs, isNew: true, text: "package " + p.Path + "\n\n" + text + "\n"}}, nil
 	}

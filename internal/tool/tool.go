@@ -18,6 +18,7 @@ import (
 
 	"ovid/internal/check"
 	"ovid/internal/compile"
+	"ovid/internal/hostfs"
 	"ovid/internal/ir"
 	"ovid/internal/module"
 	"ovid/internal/verify"
@@ -63,7 +64,10 @@ type checked struct {
 // at most module.LockTimeout. While it waits it writes one "waiting" fact,
 // so a command blocked by another writer does not look hung. If the lock
 // cannot be had it reports why and returns a nil unlock and the exit code.
-func lockModule(dir string, w io.Writer) (unlock func(), code int) {
+func lockModule(dir string, dryRun bool, w io.Writer) (unlock func(), code int) {
+	if dryRun {
+		return func() {}, ExitOK
+	}
 	if dir == "" {
 		dir = "."
 	}
@@ -78,6 +82,8 @@ func lockModule(dir string, w io.Writer) (unlock func(), code int) {
 	})
 	var te *module.LockTimeoutError
 	switch {
+	case errors.Is(err, module.ErrLockUnsupported):
+		return nil, fail(w, "unsupported_host", err.Error(), "")
 	case errors.As(err, &te):
 		emit(w, map[string]any{"ok": false, "error": "lock_timeout", "message": te.Error() + "; nothing was written",
 			"file": te.Path, "waited_ms": te.Waited.Milliseconds(),
@@ -254,6 +260,11 @@ func BuildWith(dir string, opts BuildOpts, w io.Writer) int {
 		}
 	}
 	o, err := compileToOpts(m, prog, out, cOpts)
+	if runtime.GOOS == "wasip1" && os.IsExist(err) {
+		if pe, ok := err.(*os.PathError); ok && pe.Path == out {
+			return fail(w, "write", err.Error(), "WASI cannot overwrite an existing output. Choose a fresh -o path or remove the existing output first")
+		}
+	}
 	if errors.Is(err, module.ErrProtectedOutput) {
 		return fail(w, "unsupported_host", err.Error(), "build on a Linux or macOS host")
 	}
@@ -336,7 +347,7 @@ func RunWith(dir string, args []string, o RunOpts, w io.Writer) int {
 	exe, marks := out.Bin, out.Marks
 	// A missing temporary directory is not fatal yet: stage may still hold
 	// the program in memory.
-	tmpd, terr := os.MkdirTemp("", "ovid-run-")
+	tmpd, terr := hostfs.BuildDir()
 	if terr == nil {
 		defer os.RemoveAll(tmpd)
 	}
@@ -346,7 +357,7 @@ func RunWith(dir string, args []string, o RunOpts, w io.Writer) int {
 		err = terr
 	}
 	if err != nil {
-		fail(w, "run", err.Error(), tmpHint)
+		fail(w, "run", err.Error(), stagingHint(err))
 		return ExitBuild
 	}
 	defer st.done()

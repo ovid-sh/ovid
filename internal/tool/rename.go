@@ -40,7 +40,7 @@ func identByte(c byte) bool {
 // spelled the same, or any other mention in a comment or string, is left
 // alone. It refuses names that collide and changes that add check errors.
 func Rename(dir, q, to, name string, dryRun bool, w io.Writer) int {
-	unlock, code := lockModule(dir, w)
+	unlock, code := lockModule(dir, dryRun, w)
 	if unlock == nil {
 		return code
 	}
@@ -142,7 +142,7 @@ func Rename(dir, q, to, name string, dryRun bool, w io.Writer) int {
 			return fail(w, "std", "a use sits in a shipped package", "")
 		}
 	}
-	return applySplices(w, dir, m, sps, nil, dryRun, guardNoWorse, false,
+	return applySplices(w, m, sps, nil, dryRun, guardNoWorse, false,
 		map[string]any{"from": t.ID, "to": to, "edits": len(sps), "refs": len(rs), "id": renamedID(t, old, to), "doc": doc})
 }
 

@@ -23,6 +23,15 @@ func TestHostBuildOutput(t *testing.T) {
 	var b bytes.Buffer
 	code := BuildWith(dir, BuildOpts{Out: out}, &b)
 	result := last(t, b.String())
+	if runtime.GOOS == "wasip1" {
+		if code != ExitOK || result["ok"] != true {
+			t.Fatal(b.String())
+		}
+		if info, err := os.Stat(out); err != nil || info.Size() == 0 {
+			t.Fatalf("missing public build output: %v", err)
+		}
+		return
+	}
 	msg, _ := result["message"].(string)
 	if code != ExitFail || result["error"] != "unsupported_host" || !strings.Contains(msg, "protected output staging") || !strings.Contains(msg, runtime.GOOS) || result["hint"] == nil {
 		t.Fatal(b.String())

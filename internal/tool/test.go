@@ -10,6 +10,7 @@ import (
 
 	"ovid/internal/check"
 	"ovid/internal/compile"
+	"ovid/internal/hostfs"
 	"ovid/internal/ir"
 	"ovid/internal/module"
 )
@@ -121,7 +122,7 @@ func TestWith(dir string, o TestOpts, w io.Writer) int {
 	}
 	// A missing temporary directory is not fatal yet: stage may still hold
 	// the program in memory.
-	tmpd, terr := os.MkdirTemp("", "ovid-test-")
+	tmpd, terr := hostfs.BuildDir()
 	if terr == nil {
 		defer os.RemoveAll(tmpd)
 	}
@@ -131,7 +132,7 @@ func TestWith(dir string, o TestOpts, w io.Writer) int {
 		err = terr
 	}
 	if err != nil {
-		return fail(w, "run", err.Error(), tmpHint)
+		return fail(w, "run", err.Error(), stagingHint(err))
 	}
 	defer st.done()
 	passed, failed := 0, 0

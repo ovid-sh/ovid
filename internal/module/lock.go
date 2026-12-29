@@ -1,10 +1,13 @@
 package module
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
 )
+
+var ErrLockUnsupported = errors.New("module writes require file locking, unavailable on this host")
 
 // DefaultLockTimeout is how long a writer waits for another one to release
 // the module lock before it gives up.

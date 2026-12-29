@@ -26,11 +26,14 @@ ovid help           # overview; `ovid help agent` is everything before a first e
 
 ## Building the CLI for other hosts
 
-Run `./scripts/build-tools.sh` from the repository root to build the CLI
-for Linux amd64, Windows amd64, macOS arm64 and WASI Preview 1. Outputs
-go under `bin/<os>-<arch>/`. These targets describe the host running the
-compiler. Generated programs still target Linux x86-64. Windows and WASI
-builds currently reject source edits, dependency pinning and binary output.
+To cross-compile the **Ovid CLI itself**, run `./scripts/build-tools.sh` from
+the repository root. It writes the four default builds under
+`bin/<os>-<arch>/`. A WASI-hosted CLI can check modules and emit Linux
+x86-64 binaries to new paths in a writable preopened directory with hard link
+support. It publishes the completed public file with a link and refuses
+to overwrite existing files, initialize or edit modules, pin packages,
+or write dumps to files. Use `ovid dump` on stdout. Commands that launch
+external tools or programs require a host with process support.
 
 ## A module
 
@@ -80,10 +83,10 @@ successful `show` prints a header and the source with no JSON line, and
 | `ovid grep <regexp>` | matching lines grouped by file and enclosing decl |
 | `--json` | on `outline`, `show`, `refs`, `grep`: one JSON record per line instead of text |
 | `--offset N`, `--limit N` | `outline`, `refs`, and `grep` print 200 records a page; the last line has `total`, `has_more`, and `next_offset` |
-| `ovid edit <file\|-> [--show]` | batch of replace/delete/insert/append ops, planned and checked as one (a refused batch writes nothing); returns new ids and hashes |
+| `ovid edit <file\|-> [--show]` | batch of replace/delete/insert/append ops, planned and checked as one (a refused batch leaves source unchanged); returns new ids and hashes |
 | `ovid replace <id>`, `insert --after <id>`, `append <id>`, `delete <id>` | one edit op with its code on stdin, so a heredoc needs no JSON escaping |
 | `ovid rename <id\|name> <new>` | rewrites the declaration and the uses the checker resolved to it, never a field or local spelled the same; refuses collisions and new errors |
-| `ovid move <id\|name>... <pkg>` | move decls to another (or a new) package, planned and checked as one (a refused move writes nothing); requalifies uses, adds imports |
+| `ovid move <id\|name>... <pkg>` | move decls to another (or a new) package, planned and checked as one (a refused move leaves source unchanged); requalifies uses, adds imports |
 | `ovid dump [--pkg P] [-o file]` | the program tree as one JSON document (large, for tools); `--pkg` keeps one package, `-o` writes it to a file |
 
 All commands take `-C <dir>`; by default they use the module that contains
@@ -104,7 +107,9 @@ a statement that took the id, while edits to other decls are unaffected. After a
 checked in memory. An edit that adds check errors is refused unless
 `--allow-broken` is given; `--require-clean` also refuses one that leaves
 any, `--verify` also runs Z3 verification on touched functions and their
-direct callers before writing, and `--dry-run` never writes.
+direct callers before writing. `--dry-run` leaves source files unchanged.
+Loading dependencies may populate `.ovid/cache`, and `--verify` may
+update the verification cache even during a dry run.
 
 Agents can share a module. On Unix, writers take a lock on `ovid.mod` and
 run one at a time, and files are replaced atomically, so no edit is lost to
