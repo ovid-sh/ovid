@@ -27,9 +27,10 @@ func Target(name string) (string, string, error) {
 		return "darwin/arm64", "", nil
 	case "macos/amd64", "darwin/amd64":
 		return "darwin/amd64", "", nil
-
+	case "wasm", "wasip1/wasm":
+		return "wasip1/wasm", ".wasm", nil
 	}
-	return "", "", fmt.Errorf("unknown target %q (choose linux, windows or macos)", name)
+	return "", "", fmt.Errorf("unknown target %q (choose linux, windows, macos or wasm)", name)
 }
 
 //go:embed guest/runtime.go guest/host_*.go

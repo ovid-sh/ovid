@@ -1,4 +1,4 @@
-//go:build linux || darwin || windows
+//go:build linux || darwin || windows || wasip1
 
 package guest
 
@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"runtime"
 	"slices"
 )
 
@@ -31,8 +32,8 @@ const addressLimit = 1 << 30
 func pageRound(n int64) int64 { return (n + pageSize - 1) &^ (pageSize - 1) }
 
 func mapRegion(n int64) int64 {
-
-	if n <= 0 || n > addressLimit {
+	// Bound the Go metadata for sparse WASI mappings as well.
+	if n <= 0 || n > addressLimit || (runtime.GOOS == "wasip1" && len(mappings) >= 8192) {
 		return -12
 	}
 	n = pageRound(n)
